@@ -72,12 +72,11 @@ try:
         parse_config,
     )
     from observability import EventSeverity, ObservabilityDatabase, ObservabilityManager, SystemEventCategory
-    from observability_client import ObservabilityClient, format_observability_payload
     from schema_controller import InputSchemaController, SchemaControl, SchemaController
     from secret_manager import SecretManager, _normalize_provider, resolve_secret_env_var
     from tls_utils import enrich_mongo_tls_uri, enrich_postgres_tls_dsn, enrich_redis_tls_url
-    from tool_registry import ToolRegistry
-    from tool_registry_client import (
+    from tool_registry import (
+        ToolRegistry,
         normalize_tags,
         normalize_tool_errors,
         resolve_tool_execution_error,
@@ -110,16 +109,57 @@ except ImportError:
         parse_config,
     )
     from .observability import EventSeverity, ObservabilityDatabase, ObservabilityManager, SystemEventCategory
-    from .observability_client import ObservabilityClient, format_observability_payload
     from .schema_controller import InputSchemaController, SchemaControl, SchemaController
     from .secret_manager import SecretManager, _normalize_provider, resolve_secret_env_var
     from .tls_utils import enrich_mongo_tls_uri, enrich_postgres_tls_dsn, enrich_redis_tls_url
-    from .tool_registry import ToolRegistry
-    from .tool_registry_client import (
+    from .tool_registry import (
+        ToolRegistry,
         normalize_tags,
         normalize_tool_errors,
         resolve_tool_execution_error,
     )
+
+try:
+    from observability_client import ObservabilityClient, format_observability_payload
+except ImportError:
+    try:
+        from .observability_client import ObservabilityClient, format_observability_payload
+    except ImportError:
+        ObservabilityClient = None  # type: ignore[assignment,misc]
+
+        def format_observability_payload(
+            platform: str,
+            *,
+            tool_calls: List[Dict[str, Any]],
+            system_events: List[Dict[str, Any]],
+            server_status: Optional[Dict[str, Any]] = None,
+        ) -> Union[str, Dict[str, Any]]:
+            """Fallback formatter for JSON and Prometheus observability exports."""
+            norm = (platform or "json").strip().lower()
+            if norm == "json":
+                return {
+                    "tool_calls": tool_calls,
+                    "system_events": system_events,
+                    "server_status": server_status or {},
+                }
+            if norm == "prometheus":
+                total_calls = len(tool_calls)
+                failed_calls = sum(1 for c in tool_calls if not c.get("success", True))
+                lines = [
+                    "# HELP mcp_tool_calls_total Total recorded MCP tool calls.",
+                    "# TYPE mcp_tool_calls_total counter",
+                    f"mcp_tool_calls_total {total_calls}",
+                    "# HELP mcp_tool_calls_failed_total Total failed MCP tool calls.",
+                    "# TYPE mcp_tool_calls_failed_total counter",
+                    f"mcp_tool_calls_failed_total {failed_calls}",
+                    "# HELP mcp_system_events_total Total recorded MCP system events.",
+                    "# TYPE mcp_system_events_total counter",
+                    f"mcp_system_events_total {len(system_events)}",
+                ]
+                return "\n".join(lines) + "\n"
+            raise ValueError(
+                f"Unsupported observability export platform '{platform}' without observability_client installed."
+            )
 
 # Configure logging to stderr to preserve stdout for JSON-RPC MCP messages
 logging.basicConfig(
@@ -1018,9 +1058,12 @@ def create_universal_mcp_server(
 
     init_kwargs: Dict[str, Any] = {}
     init_sig = inspect.signature(FastMCP.__init__)
-    if "host" in init_sig.parameters:
+    has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in init_sig.parameters.values()
+    )
+    if "host" in init_sig.parameters or has_var_kw:
         init_kwargs["host"] = resolved_host
-    if "port" in init_sig.parameters:
+    if "port" in init_sig.parameters or has_var_kw:
         init_kwargs["port"] = resolved_port
 
     server = FastMCP(
@@ -1056,7 +1099,12 @@ def create_universal_mcp_server(
     server.schema_controller = sc_controller
     server.observability = obs_mgr
     server.observability_db = obs_mgr.db
-    server.get_observability_client = lambda: ObservabilityClient(manager=obs_mgr)
+    def _get_obs_client() -> Any:
+        if ObservabilityClient is None:
+            raise RuntimeError("observability_client is not installed in this environment.")
+        return ObservabilityClient(manager=obs_mgr)
+
+    server.get_observability_client = _get_obs_client
     server.proxy = proxy
     server.registry = tool_registry
     server.gateway_config_manager = gateway_config_manager
@@ -3245,7 +3293,23 @@ def run_mcp_server(mcp_server: Any, *, transport: str, host: str, port: int) -> 
         uvicorn.run(app, **uv_kwargs)
         return
 
-    mcp_server.run(transport=transport)
+    run_sig = inspect.signature(mcp_server.run)
+    run_has_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in run_sig.parameters.values()
+    )
+    run_kwargs: Dict[str, Any] = {"transport": transport}
+    if transport in ("streamable-http", "sse"):
+        if "host" in run_sig.parameters or run_has_var_kw:
+            run_kwargs["host"] = host
+        if "port" in run_sig.parameters or run_has_var_kw:
+            run_kwargs["port"] = port
+        settings_obj = getattr(mcp_server, "settings", None)
+        if settings_obj is not None:
+            if hasattr(settings_obj, "host"):
+                settings_obj.host = host
+            if hasattr(settings_obj, "port"):
+                settings_obj.port = port
+    mcp_server.run(**run_kwargs)
 
 
 def main() -> None:

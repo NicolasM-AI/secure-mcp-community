@@ -746,21 +746,75 @@ obs.push_to_sync("splunk", "https://splunk.internal:8088/services/collector", ap
 
 ## Docker & Cloud Run Deployment
 
-Build and run the container locally or deploy to Google Cloud Run:
+### 1. Build with `--build-arg` Flags & Inject Secrets at Runtime
+
+Pass non-sensitive server settings and secret manager references via `--build-arg`, and supply actual secret values at runtime (`docker run -e` / `--env-file` or mounted secret files) so clear-text secrets are never baked into image layers:
 
 ```bash
-docker build -t secure-mcp .
+docker build \
+  --build-arg SECRET_MANAGER_PROVIDER=vault \
+  --build-arg SECRET_MANAGER_KEY=VAULT_TOKEN \
+  --build-arg SECRET_PROJECT_ID=secure-mcp \
+  --build-arg CLIENT_ID_SECRET="oauth#client_id" \
+  --build-arg CLIENT_SECRET_SECRET="oauth#client_secret" \
+  --build-arg VAULT_ADDR="https://vault.corp.internal:8200" \
+  --build-arg TOKEN_URL="https://api.example.com/oauth2/token" \
+  --build-arg API_BASE_URL="https://api.example.com" \
+  --build-arg PORT=8080 \
+  -t secure-mcp .
 
+# Inject actual secret values at runtime (never via --build-arg)
 docker run --rm -p 8080:8080 \
-  -e PORT=8080 \
-  -e MCP_TRANSPORT=streamable-http \
-  -e HOST=0.0.0.0 \
-  -e CLIENT_ID="$CLIENT_ID" \
-  -e CLIENT_SECRET="$CLIENT_SECRET" \
-  -e TOKEN_URL="https://api.example.com/oauth2/token" \
-  -e API_BASE_URL="https://api.example.com" \
+  -e VAULT_TOKEN="$VAULT_TOKEN" \
   secure-mcp
 ```
+
+### 2. Pass or Override `CLIENT_ID_SECRET`, `CLIENT_SECRET_SECRET` & CLI Flags at Runtime
+
+All build-time settings can also be supplied or overridden at `docker run` time via `-e` / `--env-file` or by appending `src/server.py` CLI flags directly:
+
+```bash
+# Override via runtime environment variables
+docker run --rm -p 8080:8080 \
+  -e SECRET_MANAGER_PROVIDER=vault \
+  -e SECRET_MANAGER_KEY=VAULT_TOKEN \
+  -e CLIENT_ID_SECRET="oauth#client_id" \
+  -e CLIENT_SECRET_SECRET="oauth#client_secret" \
+  -e VAULT_ADDR="https://vault.corp.internal:8200" \
+  -e VAULT_TOKEN="$VAULT_TOKEN" \
+  secure-mcp
+
+# Or override via CLI flags (highest precedence)
+docker run --rm -p 8080:8080 \
+  -e VAULT_TOKEN="$VAULT_TOKEN" \
+  secure-mcp \
+  --client-id-secret "oauth#client_id" \
+  --client-secret-secret "oauth#client_secret"
+```
+
+### 3. Pass `server_config.json` at Runtime
+
+Mount `server_config.json` (or a configuration directory) read-only into the container and reference it with `--server-config` (`-f`) or `SERVER_CONFIG`:
+
+```bash
+# Option A: pass via --server-config (-f) CLI flag
+docker run --rm -p 8000:8000 \
+  -v "$(pwd)/server_config.json:/config/server_config.json:ro" \
+  -e VAULT_TOKEN="$VAULT_TOKEN" \
+  secure-mcp \
+  --server-config /config/server_config.json
+
+# Option B: pass via SERVER_CONFIG environment variable
+docker run --rm -p 8000:8000 \
+  -v "$(pwd)/server_config.json:/config/server_config.json:ro" \
+  -e SERVER_CONFIG=/config/server_config.json \
+  -e VAULT_TOKEN="$VAULT_TOKEN" \
+  secure-mcp
+```
+
+- **Configuration precedence**: `CLI flags` > `server_config.json` > `ENV` (including `Dockerfile` defaults) > `built-in defaults`. When setting `"host"` inside `server_config.json`, use `"0.0.0.0"` (or pass `--host 0.0.0.0`) so Docker port publishing (`-p`) can reach the listener.
+- **Referenced files**: If `server_config.json` references local paths (`tools_path`, `gateway_config`, `frontend_auth_config`, `agent_onboarding_config`), mount their directory into the container as well (e.g., `-v "$(pwd)/config:/config:ro"`).
+- **File permissions**: The container runs as non-root user `mcp` (`uid=10001`). Ensure mounted files are readable by UID `10001` (e.g., `chmod 0644`), or run with `--user "$(id -u):$(id -g)"` when keeping `0600` permissions on the host.
 
 ---
 

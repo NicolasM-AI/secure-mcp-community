@@ -330,7 +330,9 @@ Placé à la racine de l'outil (`tool.errors`) ou dans `tool.data.errors`. Accep
 
 ## 3. `server_config.json` — Configuration globale du serveur MCP
 
-Chargé via `--server-config` ou la variable d'environnement `SERVER_CONFIG` (`load_server_config` dans `server.py`).
+Chargé via `--server-config` (`-f`) ou la variable d'environnement `SERVER_CONFIG` (`load_server_config` dans `src/server.py`).
+
+* **Utilisation avec Docker au runtime** : montez le fichier (et tout dossier référencé par `tools_path`, `gateway_config`, `frontend_auth_config`, `agent_onboarding_config`) en lecture seule via `-v "$(pwd)/config:/config:ro"` puis passez `--server-config /config/server_config.json` ou `-e SERVER_CONFIG=/config/server_config.json`. Définissez `"host": "0.0.0.0"` dans `server_config.json` pour exposer le port du conteneur (`-p`) et assurez-vous que les fichiers montés sont lisibles par l'utilisateur non-root `mcp` (`uid=10001`, ex. `chmod 0644` ou `--user "$(id -u):$(id -g)"`).
 
 ### 3.1 Organisation des sections
 

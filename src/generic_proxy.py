@@ -24,7 +24,13 @@ except ImportError:
 try:
     from tool_registry_client import resolve_tool_execution_error
 except ImportError:
-    from .tool_registry_client import resolve_tool_execution_error
+    try:
+        from .tool_registry_client import resolve_tool_execution_error
+    except ImportError:
+        try:
+            from tool_registry import resolve_tool_execution_error
+        except ImportError:
+            from .tool_registry import resolve_tool_execution_error
 
 # Configure logging for production-grade observability
 logging.basicConfig(

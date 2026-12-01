@@ -658,13 +658,58 @@ export AGENT_ADMIN_API_KEY="$(openssl rand -hex 32)"
 - **Local HTTPS / mTLS**: Add `--tls-certfile ./certs/server.crt --tls-keyfile ./certs/server.key --tls-ca-certs ./certs/ca.crt` (and `--tls-client-auth` for mTLS).
 - **Local Offline Smoke Test (`stdio` or `streamable-http` with `--mock-mode`)**:
   ```bash
-  .venv/bin/python server.py \
+  PYTHONPATH=src .venv/bin/python src/server.py \
     --transport streamable-http \
     --host 127.0.0.1 \
     --port 8000 \
     --tools-path ./tools \
     --mock-mode
   ```
+- **Local Docker Container (`--build-arg` Secret References, Runtime Overrides & Mounted `server_config.json`)**:
+  - **Build with secret-manager references & inject secret values at runtime**:
+    ```bash
+    docker build \
+      --build-arg SECRET_MANAGER_PROVIDER=vault \
+      --build-arg SECRET_MANAGER_KEY=VAULT_TOKEN \
+      --build-arg SECRET_PROJECT_ID=secure-mcp \
+      --build-arg CLIENT_ID_SECRET="oauth#client_id" \
+      --build-arg CLIENT_SECRET_SECRET="oauth#client_secret" \
+      --build-arg VAULT_ADDR="https://vault.corp.internal:8200" \
+      --build-arg PORT=8000 \
+      -t secure-mcp:local .
+
+    docker run --rm -p 8000:8000 \
+      -e VAULT_TOKEN="${VAULT_TOKEN}" \
+      secure-mcp:local
+    ```
+  - **Pass or override `CLIENT_ID_SECRET` & `CLIENT_SECRET_SECRET` at runtime** (via `-e` / `--env-file` or CLI flags):
+    ```bash
+    # Via runtime environment variables
+    docker run --rm -p 8000:8000 \
+      -e CLIENT_ID_SECRET="oauth#client_id" \
+      -e CLIENT_SECRET_SECRET="oauth#client_secret" \
+      -e VAULT_TOKEN="${VAULT_TOKEN}" \
+      secure-mcp:local
+
+    # Or via CLI flags (highest precedence)
+    docker run --rm -p 8000:8000 \
+      -e VAULT_TOKEN="${VAULT_TOKEN}" \
+      secure-mcp:local \
+      --client-id-secret "oauth#client_id" \
+      --client-secret-secret "oauth#client_secret"
+    ```
+  - **Mount `server_config.json` (and companion config/tools directories) at runtime**:
+    ```bash
+    # Via --server-config (-f) CLI flag (or set -e SERVER_CONFIG=/config/server_config.json)
+    docker run --rm -p 8000:8000 \
+      -v "$(pwd)/config:/config:ro" \
+      -e VAULT_TOKEN="${VAULT_TOKEN}" \
+      secure-mcp:local \
+      --server-config /config/server_config.json
+    ```
+    - **Precedence**: `CLI flags` > `server_config.json` > `ENV` (including `Dockerfile` defaults) > `built-in defaults`. Ensure `"host": "0.0.0.0"` is set in `server_config.json` (or pass `--host 0.0.0.0`) so published Docker ports (`-p`) can reach the server.
+    - **Referenced paths**: Mount any directory referenced by `tools_path`, `gateway_config`, `frontend_auth_config`, or `agent_onboarding_config` inside `server_config.json` (e.g., `-v "$(pwd)/config:/config:ro"`).
+    - **Non-root user (`uid=10001`)**: The container runs as `mcp` (`10001:10001`). Ensure mounted files are readable by UID `10001` (`chmod 0644`), or pass `--user "$(id -u):$(id -g)"` when keeping restricted `0600` permissions on the host.
 
 ---
 
