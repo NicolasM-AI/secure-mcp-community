@@ -1,0 +1,3301 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#     "mcp>=1.0.0",
+#     "httpx>=0.27.0",
+# ]
+# ///
+"""
+Generic MCP Server.
+Exposes tools for retrieving and triggering actions,
+with automatic OAuth2 token acquisition and renewal.
+"""
+
+import argparse
+import asyncio
+import inspect
+import json
+import logging
+import os
+import re
+import ssl
+import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+try:
+    from mcp.server.fastmcp import FastMCP
+except ImportError:
+    try:
+        from mcp.server.mcpserver import MCPServer as FastMCP
+    except ImportError:
+        try:
+            from fastmcp import FastMCP
+        except ImportError:
+            raise ImportError(
+                "Could not import FastMCP or MCPServer. Please ensure 'mcp' is installed."
+            )
+
+# Ensure the package directory is importable
+current_dir = os.path.dirname(os.path.abspath(__file__))
+parent_dir = os.path.dirname(current_dir)
+if current_dir not in sys.path:
+    sys.path.insert(0, current_dir)
+if parent_dir not in sys.path:
+    sys.path.insert(0, parent_dir)
+
+try:
+    from agent_onboarding import (
+        AgentIdentity, 
+        AgentOnboarding,
+        AgentOnboardingPolicy,
+    )
+    from agent_permissioning import (
+        AgentPermissioning,
+        PermissionCheckResult,
+        PermissionController,
+        PermissionRequestHandler,
+    )
+    from backend_auth import BackendAuthManager, OAuth2TokenManager
+    from frontend_auth import AuthSession, FrontendAuthError, FrontendAuthFacade, _extract_incoming_mcp_auth_headers
+    from frontend_auth_config import FrontendAuthConfigManager
+    from gateway import InMemoryGatewayDatabase, MCPGateway
+    from gateway_config_manager import GatewayConfigManager
+    from generic_proxy import (
+        INTERNAL_CONTEXT_KEYS,
+        ProxyService,
+        aggregate_tool_inputs,
+        extract_tool_def,
+        extract_url_placeholders,
+        get_tool_auth_info,
+        interpolate_url_placeholders,
+        parse_config,
+    )
+    from observability import EventSeverity, ObservabilityDatabase, ObservabilityManager, SystemEventCategory
+    from observability_client import ObservabilityClient, format_observability_payload
+    from schema_controller import InputSchemaController, SchemaControl, SchemaController
+    from secret_manager import SecretManager, _normalize_provider, resolve_secret_env_var
+    from tls_utils import enrich_mongo_tls_uri, enrich_postgres_tls_dsn, enrich_redis_tls_url
+    from tool_registry import ToolRegistry
+    from tool_registry_client import (
+        normalize_tags,
+        normalize_tool_errors,
+        resolve_tool_execution_error,
+    )
+except ImportError:
+    from .agent_onboarding import (
+        AgentIdentity,
+        AgentOnboarding,
+        AgentOnboardingPolicy,
+    )
+    from .agent_permissioning import (
+        AgentPermissioning,
+        PermissionCheckResult,
+        PermissionController,
+        PermissionRequestHandler,
+    )
+    from .backend_auth import BackendAuthManager, OAuth2TokenManager
+    from .frontend_auth import AuthSession, FrontendAuthError, FrontendAuthFacade, _extract_incoming_mcp_auth_headers
+    from .frontend_auth_config import FrontendAuthConfigManager
+    from .gateway import InMemoryGatewayDatabase, MCPGateway
+    from .gateway_config_manager import GatewayConfigManager
+    from .generic_proxy import (
+        INTERNAL_CONTEXT_KEYS,
+        ProxyService,
+        aggregate_tool_inputs,
+        extract_tool_def,
+        extract_url_placeholders,
+        get_tool_auth_info,
+        interpolate_url_placeholders,
+        parse_config,
+    )
+    from .observability import EventSeverity, ObservabilityDatabase, ObservabilityManager, SystemEventCategory
+    from .observability_client import ObservabilityClient, format_observability_payload
+    from .schema_controller import InputSchemaController, SchemaControl, SchemaController
+    from .secret_manager import SecretManager, _normalize_provider, resolve_secret_env_var
+    from .tls_utils import enrich_mongo_tls_uri, enrich_postgres_tls_dsn, enrich_redis_tls_url
+    from .tool_registry import ToolRegistry
+    from .tool_registry_client import (
+        normalize_tags,
+        normalize_tool_errors,
+        resolve_tool_execution_error,
+    )
+
+# Configure logging to stderr to preserve stdout for JSON-RPC MCP messages
+logging.basicConfig(
+    stream=sys.stderr,
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("secure-mcp.server")
+
+
+def _format_tool_entry(tool: Dict[str, Any]) -> Dict[str, Any]:
+    """Formats a normalized registry tool into a secret-safe summary dictionary."""
+    ident = tool.get("identity", {})
+    conn = tool.get("connection", {})
+    data = tool.get("data", {})
+    auth_info = get_tool_auth_info(tool)
+
+    has_secret_auth = bool(conn.get("api_key") or conn.get("api_secret"))
+    auth_method = (
+        conn.get("auth_mechanism")
+        or conn.get("auth_type")
+        or ("token" if auth_info["mechanism"] == "token" else ("api_secret" if has_secret_auth else "none"))
+    )
+
+    entry: Dict[str, Any] = {
+        "name": ident.get("name", ""),
+        "description": ident.get("description", ""),
+        "tags": normalize_tags(ident.get("tags", "")),
+        "method": conn.get("method", "GET").upper(),
+        "url": conn.get("url", ""),
+        "auth_method": auth_method,
+        "input": data.get("input", {}),
+        "output": data.get("output", {}),
+        "errors": normalize_tool_errors(
+            tool.get("errors")
+            if tool.get("errors") is not None
+            else data.get("errors")
+        ),
+    }
+    if conn.get("headers"):
+        entry["headers"] = conn["headers"]
+    if auth_info.get("auth_id"):
+        entry["auth_id"] = auth_info["auth_id"]
+    if "annotations" in tool:
+        entry["annotations"] = tool["annotations"]
+    if "throttling" in tool:
+        entry["throttling"] = tool["throttling"]
+    if "rate_limiting" in tool:
+        entry["rate_limiting"] = tool["rate_limiting"]
+    if "idempotency" in tool:
+        entry["idempotency"] = tool["idempotency"]
+    if "schema_control" in tool:
+        entry["schema_control"] = tool["schema_control"]
+    return entry
+
+
+def _build_tool_registry(
+    registry_source: Optional[str] = None,
+    tools_path: Optional[str] = None,
+    registry_options: Optional[Dict[str, Any]] = None,
+) -> ToolRegistry:
+    """Initializes ToolRegistry from JSON, Redis, MongoDB, Firestore, PostgreSQL, or in-memory."""
+    opts: Dict[str, Any] = dict(registry_options or {})
+    source = registry_source or os.getenv("REGISTRY_SOURCE")
+    resolved_path = opts.get("path") or tools_path or os.getenv("TOOLS_PATH")
+
+    if source:
+        norm_src = source.strip().lower()
+        if norm_src in ("postgre", "postgresql"):
+            source = "postgres"
+        elif norm_src == "mongo":
+            source = "mongodb"
+        else:
+            source = norm_src
+
+    if not source:
+        if resolved_path:
+            source = "json"
+            opts["path"] = resolved_path
+        else:
+            default_candidates = [
+                os.path.join(os.getcwd(), "tools.json"),
+                os.path.join(current_dir, "tools.json"),
+            ]
+            existing_default = next((p for p in default_candidates if os.path.isfile(p)), None)
+            if existing_default:
+                source = "json"
+                opts["path"] = existing_default
+            else:
+                return ToolRegistry("memory", tools=opts.get("tools", []))
+
+    if source == "json":
+        if "path" not in opts:
+            if not resolved_path:
+                raise ValueError("JSON registry source requires 'tools_path' or 'path' option.")
+            opts["path"] = resolved_path
+    elif source == "redis" and "client" not in opts:
+        import redis
+
+        redis_url = opts.pop("redis_url", None) or os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        redis_url = enrich_redis_tls_url(redis_url)
+        if os.getenv("REDIS_COLLECTION"):
+            opts.setdefault("collection", os.getenv("REDIS_COLLECTION"))
+        opts["client"] = redis.from_url(redis_url)
+    elif source == "mongodb" and "collection" not in opts:
+        import pymongo
+
+        mongo_uri = opts.pop("mongo_uri", None) or os.getenv("MONGO_URI", "mongodb://localhost:27017")
+        mongo_uri = enrich_mongo_tls_uri(mongo_uri)
+        db_name = opts.pop("db_name", None) or os.getenv("MONGO_DB", "mcp")
+        col_name = opts.pop("collection_name", None) or os.getenv("MONGO_COLLECTION", "tools")
+        opts["collection"] = pymongo.MongoClient(mongo_uri)[db_name][col_name]
+    elif source == "firestore" and "collection" not in opts:
+        from google.cloud import firestore
+
+        project = opts.pop("project", None) or os.getenv("GOOGLE_CLOUD_PROJECT")
+        col_name = opts.pop("collection_name", None) or os.getenv("FIRESTORE_COLLECTION", "tools")
+        client = firestore.Client(project=project) if project else firestore.Client()
+        opts["collection"] = client.collection(col_name)
+    elif source == "postgres" and "conn" not in opts:
+        dsn = opts.pop("dsn", None) or os.getenv("POSTGRES_DSN") or os.getenv("DATABASE_URL")
+        if not dsn:
+            raise ValueError("Postgres registry source requires 'conn' option or POSTGRES_DSN/DATABASE_URL.")
+        dsn = enrich_postgres_tls_dsn(dsn)
+        if os.getenv("POSTGRES_TABLE"):
+            opts.setdefault("table", os.getenv("POSTGRES_TABLE"))
+        if os.getenv("POSTGRES_VECTOR_COLUMN"):
+            opts.setdefault("vector_column", os.getenv("POSTGRES_VECTOR_COLUMN"))
+        try:
+            import psycopg
+
+            opts["conn"] = psycopg.connect(dsn)
+        except ImportError:
+            import psycopg2
+
+            opts["conn"] = psycopg2.connect(dsn)
+
+    return ToolRegistry(source, **opts)
+
+
+REGISTRY_SOURCE_ALIASES = {
+    "postgre": "postgres",
+    "postgresql": "postgres",
+    "mongo": "mongodb",
+}
+VALID_REGISTRY_SOURCES = ("json", "redis", "mongodb", "firestore", "postgres", "memory")
+VALID_TRANSPORTS = ("stdio", "sse", "streamable-http")
+
+
+def _parse_bool(value: Any) -> bool:
+    """Coerces booleans or string representations ('true', '1', 'yes') to bool."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes")
+    return bool(value)
+
+
+def load_server_config(
+    server_config: Union[str, os.PathLike, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    Loads and normalizes server configuration from a JSON file path or dictionary.
+
+    Supports flat top-level keys matching CLI arguments (snake_case or kebab-case)
+    as well as optional nested 'oauth'/'auth', 'registry', and 'server' sections.
+    """
+    base_dir: Optional[str] = None
+    if isinstance(server_config, (str, os.PathLike)):
+        config_path = os.path.abspath(os.fspath(server_config))
+        base_dir = os.path.dirname(config_path)
+        with open(config_path, "r", encoding="utf-8") as f:
+            raw_data = json.load(f)
+    elif isinstance(server_config, dict):
+        raw_data = dict(server_config)
+    else:
+        raise ValueError(f"Unsupported server_config type: {type(server_config)}")
+
+    if not isinstance(raw_data, dict):
+        raise ValueError("Server configuration JSON must be an object (dict).")
+
+    merged: Dict[str, Any] = {}
+    sm_section_norm: Dict[str, Any] = {}
+    raw_sm = raw_data.get("secret_manager") or raw_data.get("secret-manager")
+    if isinstance(raw_sm, dict):
+        for k, v in raw_sm.items():
+            sm_section_norm[str(k).replace("-", "_")] = v
+        secrets_sub = sm_section_norm.get("secrets")
+        if isinstance(secrets_sub, dict):
+            norm_secrets = {str(k).replace("-", "_"): v for k, v in secrets_sub.items()}
+            if "client_id" in norm_secrets and "client_id_secret" not in sm_section_norm:
+                sm_section_norm["client_id_secret"] = norm_secrets["client_id"]
+            if "client_secret" in norm_secrets and "client_secret_secret" not in sm_section_norm:
+                sm_section_norm["client_secret_secret"] = norm_secrets["client_secret"]
+    elif isinstance(raw_sm, str):
+        merged["secret_manager_provider"] = raw_sm
+
+    for section_key in ("oauth", "auth", "backend_auth", "registry", "server"):
+        section = raw_data.get(section_key)
+        if isinstance(section, dict):
+            for k, v in section.items():
+                merged[str(k).replace("-", "_")] = v
+
+    for k, v in raw_data.items():
+        norm_key = str(k).replace("-", "_")
+        if (
+            norm_key in ("oauth", "auth", "backend_auth", "registry", "server", "secret_manager")
+            and isinstance(v, dict)
+        ):
+            continue
+        if norm_key in ("gateway", "gateway_config"):
+            merged["gateway_config"] = v
+            continue
+        if norm_key in ("frontend_auth", "frontend_auth_config"):
+            merged["frontend_auth_config"] = v
+            continue
+        if norm_key in ("agent_onboarding", "agent_onboarding_config", "onboarding_config"):
+            merged["agent_onboarding_config"] = v
+            continue
+        if norm_key == "observability" and isinstance(v, dict):
+            if "enabled" in v and "observability_enabled" not in merged:
+                merged["observability_enabled"] = _parse_bool(v["enabled"])
+            for ok in ("redis_url", "observability_redis_url", "store_url", "cache_url"):
+                if v.get(ok) and "observability_redis_url" not in merged:
+                    merged["observability_redis_url"] = v[ok]
+                    break
+            continue
+        if norm_key in ("observability_store_url", "observability_cache_url"):
+            merged["observability_redis_url"] = v
+            continue
+        if norm_key == "tls" and isinstance(v, dict):
+            for tk, dest in (
+                ("certfile", "tls_certfile"),
+                ("tls_certfile", "tls_certfile"),
+                ("cert", "tls_certfile"),
+                ("keyfile", "tls_keyfile"),
+                ("tls_keyfile", "tls_keyfile"),
+                ("key", "tls_keyfile"),
+                ("ca_certs", "tls_ca_certs"),
+                ("tls_ca_certs", "tls_ca_certs"),
+                ("ca_cert", "tls_ca_certs"),
+                ("client_auth", "tls_client_auth"),
+                ("tls_client_auth", "tls_client_auth"),
+            ):
+                if v.get(tk) is not None and dest not in merged:
+                    merged[dest] = v[tk]
+            continue
+        if norm_key == "secret_manager" and isinstance(v, str):
+            merged["secret_manager_provider"] = v
+            continue
+        merged[norm_key] = v
+
+    if sm_section_norm:
+        merged["secret_manager_options"] = dict(sm_section_norm)
+        provider_val = sm_section_norm.get("provider") or sm_section_norm.get("type")
+        if provider_val and "secret_manager_provider" not in merged:
+            merged["secret_manager_provider"] = provider_val
+        key_val = (
+            sm_section_norm.get("key")
+            or sm_section_norm.get("vault_key")
+            or sm_section_norm.get("vault_key_env")
+            or sm_section_norm.get("vault_token_env")
+            or sm_section_norm.get("key_env")
+            or sm_section_norm.get("token_env")
+            or sm_section_norm.get("access_key")
+            or sm_section_norm.get("vault_token")
+        )
+        if key_val and "secret_manager_key" not in merged:
+            merged["secret_manager_key"] = key_val
+        if "project_id" in sm_section_norm and "secret_project_id" not in merged:
+            merged["secret_project_id"] = sm_section_norm["project_id"]
+        for field_alias, dest_key in (
+            ("vault_addr", "vault_addr"),
+            ("mount_point", "vault_mount"),
+            ("vault_mount", "vault_mount"),
+            ("namespace", "vault_namespace"),
+            ("vault_namespace", "vault_namespace"),
+            ("kv_version", "vault_kv_version"),
+            ("client_id_secret", "client_id_secret"),
+            ("client_id_secret_name", "client_id_secret"),
+            ("client_secret_secret", "client_secret_secret"),
+            ("client_secret_name", "client_secret_secret"),
+            ("client_secret_secret_name", "client_secret_secret"),
+            ("secret_name", "client_secret_secret"),
+        ):
+            if field_alias in sm_section_norm and dest_key not in merged:
+                merged[dest_key] = sm_section_norm[field_alias]
+
+    # Support top-level aliases for key and secret names
+    for key_alias in ("vault_key", "vault_key_env", "vault_token_env", "key_env", "vault_token"):
+        if key_alias in merged and "secret_manager_key" not in merged:
+            merged["secret_manager_key"] = merged[key_alias]
+    for cid_alias in ("client_id_secret_name",):
+        if cid_alias in merged and "client_id_secret" not in merged:
+            merged["client_id_secret"] = merged[cid_alias]
+    for csec_alias in ("client_secret_name", "client_secret_secret_name"):
+        if csec_alias in merged and "client_secret_secret" not in merged:
+            merged["client_secret_secret"] = merged[csec_alias]
+    for cache_alias in ("gateway_cache_url", "gateway_store_url", "cache_url", "store_url"):
+        if cache_alias in merged and "rate_limit_cache_url" not in merged:
+            merged["rate_limit_cache_url"] = merged[cache_alias]
+    if isinstance(merged.get("gateway_config"), dict) and "rate_limit_cache_url" not in merged:
+        gw_dict = merged["gateway_config"]
+        for gk in ("rate_limit_cache_url", "cache_url", "store_url"):
+            if gw_dict.get(gk):
+                merged["rate_limit_cache_url"] = gw_dict[gk]
+                break
+
+    if merged.get("scope") is not None and isinstance(merged["scope"], list):
+        merged["scope"] = " ".join(str(item) for item in merged["scope"])
+
+    if "mock_mode" in merged and merged["mock_mode"] is not None:
+        merged["mock_mode"] = _parse_bool(merged["mock_mode"])
+
+    if "port" in merged and merged["port"] is not None:
+        merged["port"] = int(merged["port"])
+
+    if merged.get("registry_source") is not None:
+        raw_rs = str(merged["registry_source"]).strip().lower()
+        merged["registry_source"] = REGISTRY_SOURCE_ALIASES.get(raw_rs, raw_rs)
+        if merged["registry_source"] not in VALID_REGISTRY_SOURCES:
+            raise ValueError(
+                f"Invalid registry_source '{merged['registry_source']}'. "
+                f"Expected one of {VALID_REGISTRY_SOURCES}."
+            )
+
+    if merged.get("transport") is not None:
+        if merged["transport"] not in VALID_TRANSPORTS:
+            raise ValueError(
+                f"Invalid transport '{merged['transport']}'. "
+                f"Expected one of {VALID_TRANSPORTS}."
+            )
+
+    if "registry_options" in merged and merged["registry_options"] is not None:
+        if not isinstance(merged["registry_options"], dict):
+            raise ValueError("'registry_options' in server_config must be a JSON object.")
+
+    tools_path = merged.get("tools_path")
+    if isinstance(tools_path, str) and tools_path and base_dir and not os.path.isabs(tools_path):
+        if not os.path.exists(tools_path):
+            rel_candidate = os.path.normpath(os.path.join(base_dir, tools_path))
+            if os.path.exists(rel_candidate):
+                merged["tools_path"] = rel_candidate
+
+    gw_cfg = merged.get("gateway_config")
+    if isinstance(gw_cfg, str) and gw_cfg and "\n" not in gw_cfg and not gw_cfg.strip().startswith("{"):
+        if base_dir and not os.path.isabs(gw_cfg) and not os.path.exists(gw_cfg):
+            rel_gw = os.path.normpath(os.path.join(base_dir, gw_cfg))
+            if os.path.exists(rel_gw):
+                merged["gateway_config"] = rel_gw
+
+    fe_cfg = merged.get("frontend_auth_config")
+    if isinstance(fe_cfg, str) and fe_cfg and "\n" not in fe_cfg and not fe_cfg.strip().startswith("{"):
+        if base_dir and not os.path.isabs(fe_cfg) and not os.path.exists(fe_cfg):
+            rel_fe = os.path.normpath(os.path.join(base_dir, fe_cfg))
+            if os.path.exists(rel_fe):
+                merged["frontend_auth_config"] = rel_fe
+
+    ao_cfg = merged.get("agent_onboarding_config")
+    if isinstance(ao_cfg, str) and ao_cfg and "\n" not in ao_cfg and not ao_cfg.strip().startswith("{"):
+        if base_dir and not os.path.isabs(ao_cfg) and not os.path.exists(ao_cfg):
+            rel_ao = os.path.normpath(os.path.join(base_dir, ao_cfg))
+            if os.path.exists(rel_ao):
+                merged["agent_onboarding_config"] = rel_ao
+
+    return merged
+
+
+def resolve_oauth_credentials(
+    client_id: Optional[str] = None,
+    client_secret: Optional[str] = None,
+    *,
+    secret_manager_provider: Optional[str] = None,
+    secret_manager_key: Optional[str] = None,
+    secret_project_id: Optional[str] = None,
+    client_id_secret: Optional[str] = None,
+    client_secret_secret: Optional[str] = None,
+    vault_addr: Optional[str] = None,
+    vault_mount: Optional[str] = None,
+    vault_namespace: Optional[str] = None,
+    secret_manager_options: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, str]:
+    """
+    Resolves OAuth2 `client_id` and `client_secret`, fetching missing values from
+    HashiCorp Vault ('vault') or Google Secret Manager ('gcp' / 'google_secret_manager')
+    when `client_id_secret` and/or `client_secret_secret` are provided.
+
+    For HashiCorp Vault, the configured access key MUST be an environment variable name
+    (e.g. 'VAULT_TOKEN' or 'MY_VAULT_KEY') rather than a clear-text token value.
+    """
+    opts: Dict[str, Any] = dict(secret_manager_options or {})
+    eff_cid_secret = (
+        client_id_secret
+        or opts.get("client_id_secret")
+        or opts.get("client_id_secret_name")
+    )
+    eff_csec_secret = (
+        client_secret_secret
+        or opts.get("client_secret_secret")
+        or opts.get("client_secret_name")
+        or opts.get("client_secret_secret_name")
+        or opts.get("secret_name")
+    )
+
+    need_cid = not client_id and bool(eff_cid_secret)
+    need_csec = not client_secret and bool(eff_csec_secret)
+    if not need_cid and not need_csec:
+        return client_id or "", client_secret or ""
+
+    provider = _normalize_provider(
+        secret_manager_provider or opts.get("provider") or opts.get("type")
+    )
+    eff_project = secret_project_id or opts.get("project_id")
+    eff_key = (
+        secret_manager_key
+        or opts.get("key")
+        or opts.get("vault_key")
+        or opts.get("vault_key_env")
+        or opts.get("vault_token_env")
+        or opts.get("key_env")
+        or opts.get("token_env")
+        or opts.get("access_key")
+        or opts.get("vault_token")
+    )
+
+    if provider == "vault":
+        # Enforce that Vault keys come from an environment variable, never clear-text config
+        vault_kwargs: Dict[str, Any] = {
+            "vault_addr": vault_addr or opts.get("vault_addr"),
+            "mount_point": vault_mount or opts.get("mount_point") or opts.get("vault_mount"),
+            "namespace": vault_namespace if vault_namespace is not None else opts.get("namespace"),
+            "kv_version": opts.get("kv_version") or opts.get("vault_kv_version"),
+            "verify": opts.get("verify"),
+        }
+        if eff_key:
+            # Validates and resolves the environment variable immediately
+            resolve_secret_env_var(str(eff_key), label="Vault key")
+            vault_kwargs["vault_token_env"] = str(eff_key)
+        elif opts.get("role_id_env") and opts.get("secret_id_env"):
+            vault_kwargs["role_id"] = resolve_secret_env_var(
+                str(opts["role_id_env"]), label="Vault AppRole role_id"
+            )
+            vault_kwargs["secret_id"] = resolve_secret_env_var(
+                str(opts["secret_id_env"]), label="Vault AppRole secret_id"
+            )
+        else:
+            # Default to VAULT_TOKEN env var (or VAULT_ROLE_ID + VAULT_SECRET_ID env vars)
+            if not (os.environ.get("VAULT_ROLE_ID") and os.environ.get("VAULT_SECRET_ID")):
+                resolve_secret_env_var("VAULT_TOKEN", label="Vault key")
+                vault_kwargs["vault_token_env"] = "VAULT_TOKEN"
+
+        sm = SecretManager(
+            provider="vault",
+            **{k: v for k, v in vault_kwargs.items() if v is not None},
+        )
+    else:
+        sm = SecretManager(
+            provider="gcp",
+            project_id=eff_project,
+            key=str(eff_key) if eff_key else None,
+            credentials=opts.get("credentials"),
+        )
+
+    raw_cache: Dict[Tuple[str, str], str] = {}
+
+    def _fetch_value(
+        secret_ref: str,
+        default_field: str,
+        explicit_field_key: Optional[str],
+        version_id: str,
+    ) -> str:
+        if "#" in secret_ref and not explicit_field_key:
+            secret_name, field_key = secret_ref.split("#", 1)
+        else:
+            secret_name, field_key = secret_ref, explicit_field_key
+
+        if field_key:
+            return sm.get_secret(
+                secret_id=secret_name,
+                project_id=eff_project,
+                version_id=version_id,
+                secret_key=field_key,
+            )
+
+        cache_key = (secret_name, version_id)
+        if cache_key not in raw_cache:
+            raw_cache[cache_key] = sm.get_secret(
+                secret_id=secret_name,
+                project_id=eff_project,
+                version_id=version_id,
+            )
+        raw_val = raw_cache[cache_key]
+
+        # If the secret is a JSON object containing 'client_id' / 'client_secret', extract it
+        try:
+            parsed = json.loads(raw_val)
+            if isinstance(parsed, dict) and default_field in parsed:
+                extracted = parsed[default_field]
+                return extracted if isinstance(extracted, str) else json.dumps(extracted)
+        except (ValueError, TypeError):
+            pass
+        return raw_val
+
+    final_cid = client_id or ""
+    final_csec = client_secret or ""
+
+    if need_cid and eff_cid_secret:
+        cid_ver = str(opts.get("client_id_version") or "latest")
+        final_cid = _fetch_value(
+            str(eff_cid_secret),
+            "client_id",
+            opts.get("client_id_secret_key"),
+            cid_ver,
+        )
+        logger.info("Resolved OAuth2 client_id from %s secret '%s'.", provider, eff_cid_secret)
+
+    if need_csec and eff_csec_secret:
+        csec_ver = str(opts.get("client_secret_version") or "latest")
+        final_csec = _fetch_value(
+            str(eff_csec_secret),
+            "client_secret",
+            opts.get("client_secret_secret_key"),
+            csec_ver,
+        )
+        logger.info("Resolved OAuth2 client_secret from %s secret '%s'.", provider, eff_csec_secret)
+
+    return final_cid, final_csec
+
+
+def create_universal_mcp_server(
+    client_id: Optional[str] = None,
+    client_secret: Optional[str] = None,
+    token_url: Optional[str] = None,
+    api_base_url: Optional[str] = None,
+    scope: Optional[str] = None,
+    mock_mode: Optional[bool] = None,
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    registry_source: Optional[str] = None,
+    tools_path: Optional[str] = None,
+    registry_options: Optional[Dict[str, Any]] = None,
+    registry: Optional[ToolRegistry] = None,
+    server_config: Optional[Union[str, os.PathLike, Dict[str, Any]]] = None,
+    secret_manager_provider: Optional[str] = None,
+    secret_manager_key: Optional[str] = None,
+    secret_project_id: Optional[str] = None,
+    client_id_secret: Optional[str] = None,
+    client_secret_secret: Optional[str] = None,
+    vault_addr: Optional[str] = None,
+    vault_mount: Optional[str] = None,
+    vault_namespace: Optional[str] = None,
+    secret_manager_options: Optional[Dict[str, Any]] = None,
+    gateway_config: Optional[Union[str, os.PathLike, Dict[str, Any], GatewayConfigManager]] = None,
+    rate_limit_cache_url: Optional[str] = None,
+    gateway: Optional[MCPGateway] = None,
+    frontend_auth_config: Optional[
+        Union[str, os.PathLike, Dict[str, Any], FrontendAuthConfigManager]
+    ] = None,
+    frontend_auth_facade: Optional[FrontendAuthFacade] = None,
+    agent_onboarding_config: Optional[
+        Union[str, os.PathLike, Dict[str, Any], AgentOnboardingPolicy]
+    ] = None,
+    agent_onboarding: Optional[AgentOnboarding] = None,
+    schema_control_enabled: Optional[bool] = None,
+    schema_controller: Optional[SchemaController] = None,
+    observability_enabled: Optional[bool] = None,
+    observability_redis_url: Optional[str] = None,
+    observability: Optional[ObservabilityManager] = None,
+    tls_certfile: Optional[str] = None,
+    tls_keyfile: Optional[str] = None,
+    tls_ca_certs: Optional[str] = None,
+    tls_client_auth: Optional[bool] = None,
+) -> Any:
+    """
+    Creates and configures a FastMCP / MCPServer instance to wrap any API.
+    All parameters can also be supplied via `server_config` (JSON file path or dict),
+    and `client_id` / `client_secret` can be dynamically fetched from HashiCorp Vault
+    or Google Secret Manager.
+    """
+    cfg = load_server_config(server_config) if server_config is not None else {}
+
+    raw_client_id = client_id if client_id is not None else cfg.get("client_id", "")
+    raw_client_secret = (
+        client_secret if client_secret is not None else cfg.get("client_secret", "")
+    )
+    resolved_client_id, resolved_client_secret = resolve_oauth_credentials(
+        client_id=raw_client_id or None,
+        client_secret=raw_client_secret or None,
+        secret_manager_provider=(
+            secret_manager_provider
+            if secret_manager_provider is not None
+            else cfg.get("secret_manager_provider")
+        ),
+        secret_manager_key=(
+            secret_manager_key
+            if secret_manager_key is not None
+            else cfg.get("secret_manager_key")
+        ),
+        secret_project_id=(
+            secret_project_id
+            if secret_project_id is not None
+            else cfg.get("secret_project_id")
+        ),
+        client_id_secret=(
+            client_id_secret
+            if client_id_secret is not None
+            else cfg.get("client_id_secret")
+        ),
+        client_secret_secret=(
+            client_secret_secret
+            if client_secret_secret is not None
+            else cfg.get("client_secret_secret")
+        ),
+        vault_addr=vault_addr if vault_addr is not None else cfg.get("vault_addr"),
+        vault_mount=vault_mount if vault_mount is not None else cfg.get("vault_mount"),
+        vault_namespace=(
+            vault_namespace
+            if vault_namespace is not None
+            else cfg.get("vault_namespace")
+        ),
+        secret_manager_options=(
+            secret_manager_options
+            if secret_manager_options is not None
+            else cfg.get("secret_manager_options")
+        ),
+    )
+    resolved_token_url = (
+        token_url if token_url is not None else (cfg.get("token_url") or "http://localhost")
+    )
+    resolved_api_base_url = (
+        api_base_url if api_base_url is not None else (cfg.get("api_base_url") or "http://localhost")
+    )
+    resolved_scope = (
+        scope if scope is not None else (cfg.get("scope") or "default_scope")
+    )
+    resolved_mock_mode = (
+        mock_mode if mock_mode is not None else bool(cfg.get("mock_mode", False))
+    )
+    resolved_host = host if host is not None else (cfg.get("host") or "127.0.0.1")
+    resolved_port = port if port is not None else int(cfg.get("port", 8000))
+    resolved_registry_source = (
+        registry_source if registry_source is not None else cfg.get("registry_source")
+    )
+    resolved_tools_path = (
+        tools_path if tools_path is not None else cfg.get("tools_path")
+    )
+    resolved_registry_options = (
+        registry_options if registry_options is not None else cfg.get("registry_options")
+    )
+
+    api_base_url = resolved_api_base_url
+
+    token_manager = OAuth2TokenManager(
+        client_id=resolved_client_id or "",
+        client_secret=resolved_client_secret or "",
+        token_url=resolved_token_url,
+        scope=resolved_scope,
+        mock_mode=resolved_mock_mode,
+    )
+    oauth_configured = bool((resolved_client_id and resolved_client_secret) or resolved_mock_mode)
+
+    # Proxy service and tool registry instances
+    tool_registry = registry if registry is not None else _build_tool_registry(
+        registry_source=resolved_registry_source,
+        tools_path=resolved_tools_path,
+        registry_options=resolved_registry_options,
+    )
+
+    resolved_schema_control_enabled = (
+        schema_control_enabled
+        if schema_control_enabled is not None
+        else (
+            _parse_bool(cfg["schema_control_enabled"])
+            if cfg.get("schema_control_enabled") is not None
+            else (
+                _parse_bool(os.getenv("SCHEMA_CONTROL_ENABLED"))
+                if os.getenv("SCHEMA_CONTROL_ENABLED") is not None
+                else True
+            )
+        )
+    )
+    if schema_controller is not None:
+        sc_controller = schema_controller
+        sc_controller.register_tools(tool_registry.tools)
+    else:
+        sc_controller = SchemaController(
+            enabled=resolved_schema_control_enabled,
+            tools=tool_registry.tools,
+        )
+    proxy = ProxyService(schema_controller=sc_controller)
+
+    # Gateway configuration manager & request gateway (in-memory or Redis/Valkey cache)
+    resolved_gateway_config = (
+        gateway_config if gateway_config is not None else cfg.get("gateway_config")
+    )
+    resolved_cache_url = (
+        rate_limit_cache_url
+        if rate_limit_cache_url is not None
+        else (
+            cfg.get("rate_limit_cache_url")
+            or os.getenv("RATE_LIMIT_CACHE_URL")
+            or os.getenv("GATEWAY_CACHE_URL")
+        )
+    )
+    if gateway is not None:
+        mcp_gateway = gateway
+        gateway_config_manager = mcp_gateway.config_manager
+        gateway_config_manager.register_tools(tool_registry.tools)
+        if resolved_gateway_config is not None and not isinstance(
+            resolved_gateway_config, GatewayConfigManager
+        ):
+            gateway_config_manager.load_config(resolved_gateway_config)
+    elif isinstance(resolved_gateway_config, GatewayConfigManager):
+        gateway_config_manager = resolved_gateway_config
+        gateway_config_manager.register_tools(tool_registry.tools)
+        mcp_gateway = MCPGateway(
+            config_manager=gateway_config_manager,
+            store_url=resolved_cache_url,
+        )
+    else:
+        gateway_config_manager = GatewayConfigManager(
+            config=resolved_gateway_config,
+            tools=tool_registry.tools,
+        )
+        mcp_gateway = MCPGateway(
+            config_manager=gateway_config_manager,
+            store_url=resolved_cache_url,
+        )
+
+    # Frontend third-party authentication facade (optional)
+    resolved_frontend_auth_config = (
+        frontend_auth_config
+        if frontend_auth_config is not None
+        else (cfg.get("frontend_auth_config") or os.getenv("FRONTEND_AUTH_CONFIG") or None)
+    )
+    fe_auth_facade: Optional[FrontendAuthFacade] = None
+    fe_auth_config_manager: Optional[FrontendAuthConfigManager] = None
+    if frontend_auth_facade is not None:
+        fe_auth_facade = frontend_auth_facade
+        fe_auth_config_manager = frontend_auth_facade.config_manager
+    elif resolved_frontend_auth_config is not None:
+        fe_auth_config_manager = (
+            resolved_frontend_auth_config
+            if isinstance(resolved_frontend_auth_config, FrontendAuthConfigManager)
+            else FrontendAuthConfigManager(resolved_frontend_auth_config)
+        )
+        fe_auth_facade = FrontendAuthFacade(fe_auth_config_manager)
+
+    def _format_frontend_auth_error(exc: FrontendAuthError) -> Dict[str, Any]:
+        err_dict = exc.to_dict()
+        err_dict.setdefault("data", None)
+        err_dict.setdefault("result", None)
+        err_dict.setdefault("headers", {})
+        return err_dict
+
+    def _enrich_gateway_context_from_session(
+        gw_ctx: Optional[Dict[str, Any]],
+        session: Optional[AuthSession],
+    ) -> Optional[Dict[str, Any]]:
+        if session is None or fe_auth_config_manager is None:
+            return gw_ctx
+        provider = fe_auth_config_manager.providers.get(session.provider_id)
+        if provider is None or not provider.workflow.propagate_user_to_gateway:
+            return gw_ctx
+        merged_ctx = dict(gw_ctx) if isinstance(gw_ctx, dict) else {}
+        if not merged_ctx.get("user_id") and session.user_id:
+            merged_ctx["user_id"] = session.user_id
+        if not merged_ctx.get("session_id") and session.session_id:
+            merged_ctx["session_id"] = session.session_id
+        return merged_ctx
+
+    # Agent Onboarding, Permissioning, PermissionController, and PermissionRequestHandler
+    resolved_agent_onboarding_config = (
+        agent_onboarding_config
+        if agent_onboarding_config is not None
+        else (cfg.get("agent_onboarding_config") or os.getenv("AGENT_ONBOARDING_CONFIG") or None)
+    )
+    if agent_onboarding is not None:
+        onboarding_mgr = agent_onboarding
+        if onboarding_mgr.permissioning._known_endpoints_provider is None:
+            onboarding_mgr.permissioning._known_endpoints_provider = tool_registry
+    else:
+        onboarding_mgr = AgentOnboarding(
+            policy=resolved_agent_onboarding_config,
+            known_endpoints_provider=tool_registry,
+        )
+    permissioning_mgr = onboarding_mgr.permissioning
+    permission_controller = onboarding_mgr.permission_controller
+    permission_request_handler = onboarding_mgr.permission_request_handler
+
+    def _extract_agent_credentials(
+        agent_context: Optional[Dict[str, Any]] = None,
+        gateway_context: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        runtime_hdrs = _extract_incoming_mcp_auth_headers()
+        call_hdrs = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
+        merged_hdrs = {**call_hdrs, **runtime_hdrs}
+        ag_ctx = agent_context if isinstance(agent_context, dict) else {}
+        gw_ctx = gateway_context if isinstance(gateway_context, dict) else {}
+
+        eff_agent_id = (
+            ag_ctx.get("agent_id")
+            or gw_ctx.get("agent_id")
+            or merged_hdrs.get("x-agent-id")
+            or merged_hdrs.get("x-mcp-agent-id")
+        )
+        eff_agent_token = (
+            ag_ctx.get("agent_token")
+            or gw_ctx.get("agent_token")
+            or merged_hdrs.get("x-agent-token")
+            or merged_hdrs.get("x-mcp-agent-token")
+        )
+        eff_ip = (
+            ag_ctx.get("agent_ip_address")
+            or ag_ctx.get("client_ip")
+            or gw_ctx.get("ip")
+            or gw_ctx.get("client_ip")
+            or (
+                merged_hdrs["x-forwarded-for"].split(",")[0].strip()
+                if "x-forwarded-for" in merged_hdrs
+                else None
+            )
+            or merged_hdrs.get("x-real-ip")
+        )
+        return (
+            str(eff_agent_id) if eff_agent_id else None,
+            str(eff_agent_token) if eff_agent_token else None,
+            str(eff_ip) if eff_ip else None,
+        )
+
+    def _format_permission_error(check_res: PermissionCheckResult) -> Dict[str, Any]:
+        err_dict = check_res.to_dict()
+        err_dict.setdefault("data", None)
+        err_dict.setdefault("result", None)
+        err_dict.setdefault("headers", {})
+        return err_dict
+
+    # Separate Observability Manager & Database (in-memory or dedicated Redis/Valkey)
+    resolved_obs_enabled = (
+        observability_enabled
+        if observability_enabled is not None
+        else (
+            _parse_bool(cfg["observability_enabled"])
+            if cfg.get("observability_enabled") is not None
+            else (
+                _parse_bool(os.getenv("OBSERVABILITY_ENABLED"))
+                if os.getenv("OBSERVABILITY_ENABLED") is not None
+                else True
+            )
+        )
+    )
+    resolved_obs_redis_url = (
+        observability_redis_url
+        if observability_redis_url is not None
+        else (cfg.get("observability_redis_url") or os.getenv("OBSERVABILITY_REDIS_URL") or None)
+    )
+    if observability is not None:
+        obs_mgr = observability
+        obs_mgr.gateway_db = mcp_gateway.db
+        obs_mgr.tool_registry = tool_registry
+        obs_mgr.agent_onboarding = onboarding_mgr
+    else:
+        obs_mgr = ObservabilityManager(
+            enabled=resolved_obs_enabled,
+            redis_url=resolved_obs_redis_url,
+            gateway_db=mcp_gateway.db,
+            tool_registry=tool_registry,
+            agent_onboarding=onboarding_mgr,
+        )
+
+    resolved_tls_certfile = (
+        tls_certfile
+        if tls_certfile is not None
+        else (cfg.get("tls_certfile") or os.getenv("TLS_CERTFILE") or None)
+    )
+    resolved_tls_keyfile = (
+        tls_keyfile
+        if tls_keyfile is not None
+        else (cfg.get("tls_keyfile") or os.getenv("TLS_KEYFILE") or None)
+    )
+    resolved_tls_ca_certs = (
+        tls_ca_certs
+        if tls_ca_certs is not None
+        else (cfg.get("tls_ca_certs") or os.getenv("TLS_CA_CERTS") or None)
+    )
+    resolved_tls_client_auth = (
+        tls_client_auth
+        if tls_client_auth is not None
+        else (
+            _parse_bool(cfg["tls_client_auth"])
+            if cfg.get("tls_client_auth") is not None
+            else _parse_bool(os.getenv("TLS_CLIENT_AUTH", "false"))
+        )
+    )
+
+    init_kwargs: Dict[str, Any] = {}
+    init_sig = inspect.signature(FastMCP.__init__)
+    if "host" in init_sig.parameters:
+        init_kwargs["host"] = resolved_host
+    if "port" in init_sig.parameters:
+        init_kwargs["port"] = resolved_port
+
+    server = FastMCP(
+        name="Universal API Proxy",
+        instructions=(
+            "MCP Server for any API. "
+            "A scalable microservice to execute arbitrary API calls on behalf of agents. "
+            "Allows to list tools, filter tools, search tools and execute a given tool. "
+            "OAuth2 Bearer authentication, token renewal, throttling, rate limiting, "
+            "and idempotency are handled automatically."
+        ),
+        **init_kwargs,
+    )
+
+    # Expose components on the server instance for programmatic inspection / lifecycle management
+    server.tls_config = {
+        "enabled": bool(resolved_tls_certfile and resolved_tls_keyfile),
+        "certfile": resolved_tls_certfile,
+        "keyfile": resolved_tls_keyfile,
+        "ca_certs": resolved_tls_ca_certs,
+        "client_auth": resolved_tls_client_auth,
+        "host": resolved_host,
+        "port": resolved_port,
+    }
+    server.token_manager = token_manager
+    server.backend_auth = token_manager
+    server.frontend_auth = fe_auth_facade
+    server.frontend_auth_config_manager = fe_auth_config_manager
+    server.agent_onboarding = onboarding_mgr
+    server.agent_permissioning = permissioning_mgr
+    server.permission_controller = permission_controller
+    server.permission_request_handler = permission_request_handler
+    server.schema_controller = sc_controller
+    server.observability = obs_mgr
+    server.observability_db = obs_mgr.db
+    server.get_observability_client = lambda: ObservabilityClient(manager=obs_mgr)
+    server.proxy = proxy
+    server.registry = tool_registry
+    server.gateway_config_manager = gateway_config_manager
+    server.gateway = mcp_gateway
+    server.gateway_db = mcp_gateway.db
+
+    if hasattr(server, "custom_route"):
+        import hmac as _hmac
+        from starlette.responses import JSONResponse, PlainTextResponse
+
+        def _extract_http_client_ip(req: Any) -> Optional[str]:
+            xff = req.headers.get("x-forwarded-for")
+            if xff:
+                return str(xff).split(",")[0].strip()
+            xri = req.headers.get("x-real-ip")
+            if xri:
+                return str(xri).strip()
+            client_obj = getattr(req, "client", None)
+            host_val = getattr(client_obj, "host", None)
+            return str(host_val) if host_val else None
+
+        def _verify_admin_key(req: Any) -> Optional[Any]:
+            expected_key = onboarding_mgr.policy.resolved_admin_api_key
+            if not expected_key:
+                return None
+            provided = (
+                req.headers.get("x-admin-api-key")
+                or (
+                    req.headers.get("authorization", "")[7:].strip()
+                    if req.headers.get("authorization", "").lower().startswith("bearer ")
+                    else ""
+                )
+            )
+            if not provided or not _hmac.compare_digest(str(provided), str(expected_key)):
+                return JSONResponse(
+                    {"error": "Unauthorized admin request.", "success": False},
+                    status_code=401,
+                )
+            return None
+
+        @server.custom_route("/healthz", methods=["GET"], include_in_schema=False)
+        async def _healthz(_request: Any) -> Any:
+            return JSONResponse({"status": "ok"})
+
+        @server.custom_route("/readyz", methods=["GET"], include_in_schema=False)
+        async def _readyz(_request: Any) -> Any:
+            return JSONResponse(
+                {
+                    "status": "ready",
+                    "tls_enabled": bool(server.tls_config.get("enabled")),
+                    "registry_source": tool_registry.source,
+                    "loaded_tools": len(tool_registry.tools),
+                    "rate_limit_store": mcp_gateway.db.store_backend,
+                    "observability_store": obs_mgr.db.backend,
+                    "observability_tls": getattr(obs_mgr.db, "tls_enabled", False),
+                    "frontend_auth_enabled": fe_auth_facade is not None,
+                    "onboarded_agents": len(onboarding_mgr.list_agents()),
+                }
+            )
+
+        def _parse_obs_query_params(qp: Any) -> Dict[str, Any]:
+            return {
+                "session_id": qp.get("session_id"),
+                "user_id": qp.get("user_id"),
+                "org_id": qp.get("org_id") or qp.get("organization_id"),
+                "tool_call_id": qp.get("tool_call_id") or qp.get("unique_tool_call_id"),
+                "agent_id": qp.get("agent_id") or qp.get("an_agent_id"),
+                "date": qp.get("date"),
+                "start_date": qp.get("start_date"),
+                "end_date": qp.get("end_date"),
+                "query": qp.get("query") or qp.get("q"),
+                "limit": int(qp["limit"]) if qp.get("limit") else None,
+                "offset": int(qp["offset"]) if qp.get("offset") else 0,
+            }
+
+        @server.custom_route(
+            "/observability/tool-calls", methods=["GET"], include_in_schema=False
+        )
+        async def _obs_tool_calls(request: Any) -> Any:
+            qp = request.query_params
+            fk = _parse_obs_query_params(qp)
+            items = obs_mgr.db.query_tool_calls(**fk)
+            fmt = qp.get("format")
+            if fmt and fmt.lower() != "json":
+                rendered = format_observability_payload(
+                    fmt,
+                    tool_calls=items,
+                    system_events=[],
+                    server_status=obs_mgr.collect_server_status(),
+                )
+                if isinstance(rendered, str):
+                    return PlainTextResponse(rendered)
+                return JSONResponse(rendered)
+            return JSONResponse({"tool_calls": items, "total": len(items)})
+
+        @server.custom_route("/observability/system", methods=["GET"], include_in_schema=False)
+        async def _obs_system(request: Any) -> Any:
+            qp = request.query_params
+            fk = _parse_obs_query_params(qp)
+            fk["category"] = qp.get("category")
+            fk["severity"] = qp.get("severity")
+            status_snap = obs_mgr.collect_server_status()
+            events = obs_mgr.db.query_system_events(**fk)
+            return JSONResponse(
+                {
+                    "server_status": status_snap,
+                    "system_events": events,
+                    "total_events": len(events),
+                }
+            )
+
+        @server.custom_route("/observability/export", methods=["GET"], include_in_schema=False)
+        async def _obs_export(request: Any) -> Any:
+            qp = request.query_params
+            fk = _parse_obs_query_params(qp)
+            tool_calls = obs_mgr.db.query_tool_calls(**fk)
+            ev_fk = dict(fk)
+            ev_fk["category"] = qp.get("category")
+            ev_fk["severity"] = qp.get("severity")
+            events = obs_mgr.db.query_system_events(**ev_fk)
+            platform = qp.get("format") or qp.get("platform") or "json"
+            try:
+                rendered = format_observability_payload(
+                    platform,
+                    tool_calls=tool_calls,
+                    system_events=events,
+                    server_status=obs_mgr.collect_server_status(),
+                )
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc), "success": False}, status_code=400)
+            if isinstance(rendered, str):
+                return PlainTextResponse(rendered)
+            return JSONResponse(rendered)
+
+        @server.custom_route("/observability/metrics", methods=["GET"], include_in_schema=False)
+        async def _obs_metrics(_request: Any) -> Any:
+            rendered = format_observability_payload(
+                "prometheus",
+                tool_calls=obs_mgr.db.query_tool_calls(),
+                system_events=obs_mgr.db.query_system_events(),
+                server_status=obs_mgr.collect_server_status(),
+            )
+            return PlainTextResponse(str(rendered))
+
+        @server.custom_route("/observability/ping", methods=["POST"], include_in_schema=False)
+        async def _obs_ping(request: Any) -> Any:
+            body_json: Dict[str, Any] = {}
+            try:
+                body_json = await request.json()
+            except Exception:
+                pass
+            subsystems = obs_mgr.check_subsystems_health()
+            endpoint_probe: Optional[Dict[str, Any]] = None
+            if body_json.get("url"):
+                endpoint_probe = await obs_mgr.probe_endpoint_ping(str(body_json["url"]))
+            resp_payload: Dict[str, Any] = {
+                "subsystems": subsystems,
+                "endpoint_probe": endpoint_probe,
+            }
+            if endpoint_probe is not None and "reachable" in endpoint_probe:
+                resp_payload["reachable"] = endpoint_probe["reachable"]
+            return JSONResponse(resp_payload)
+
+        @server.custom_route("/agents/onboard", methods=["POST"], include_in_schema=False)
+        async def _agents_onboard(request: Any) -> Any:
+            try:
+                body_json = await request.json()
+            except Exception:
+                return JSONResponse(
+                    {"error": "Invalid JSON request body.", "success": False},
+                    status_code=400,
+                )
+            res = onboarding_mgr.onboard_agent(
+                body_json,
+                client_ip=_extract_http_client_ip(request),
+            )
+            return JSONResponse(res.to_dict(include_token=True), status_code=res.status_code)
+
+        @server.custom_route("/agents", methods=["GET"], include_in_schema=False)
+        async def _agents_list(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            status_filter = request.query_params.get("status")
+            agents = [
+                rec.to_dict(include_token=False)
+                for rec in onboarding_mgr.list_agents(status=status_filter)
+            ]
+            return JSONResponse({"agents": agents, "total": len(agents)})
+
+        @server.custom_route(
+            "/agents/permissions/request", methods=["POST"], include_in_schema=False
+        )
+        async def _agents_request_permissions(request: Any) -> Any:
+            try:
+                body_json = await request.json()
+            except Exception:
+                return JSONResponse(
+                    {"error": "Invalid JSON request body.", "success": False},
+                    status_code=400,
+                )
+            aid = body_json.get("agent_id") or request.headers.get("x-agent-id")
+            atok = body_json.get("agent_token") or request.headers.get("x-agent-token")
+            perms = (
+                body_json.get("permissions")
+                or body_json.get("requested_permissions")
+                or body_json.get("endpoints")
+                or []
+            )
+            try:
+                perm_req = permission_request_handler.submit_request(
+                    str(aid or ""),
+                    perms,
+                    reason=body_json.get("reason"),
+                    agent_token=atok,
+                )
+                return JSONResponse({"success": True, **perm_req.to_dict()})
+            except PermissionError as exc:
+                return JSONResponse({"error": str(exc), "success": False}, status_code=403)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc), "success": False}, status_code=400)
+
+        @server.custom_route(
+            "/agents/permissions/requests", methods=["GET"], include_in_schema=False
+        )
+        async def _agents_list_permission_requests(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            qp = request.query_params
+            items = [
+                r.to_dict()
+                for r in permission_request_handler.list_requests(
+                    agent_id=qp.get("agent_id"),
+                    status=qp.get("status"),
+                )
+            ]
+            return JSONResponse({"requests": items, "total": len(items)})
+
+        @server.custom_route(
+            "/agents/permissions/requests/{request_id}/approve",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agents_approve_permission_request(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            req_id = request.path_params["request_id"]
+            body_json: Dict[str, Any] = {}
+            try:
+                body_json = await request.json()
+            except Exception:
+                pass
+            try:
+                resolved = permission_request_handler.approve_request(
+                    req_id,
+                    permissions=body_json.get("permissions"),
+                    approved_by=str(body_json.get("approved_by") or "server"),
+                    note=body_json.get("note"),
+                )
+                return JSONResponse({"success": True, **resolved.to_dict()})
+            except KeyError as exc:
+                return JSONResponse({"error": str(exc), "success": False}, status_code=404)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc), "success": False}, status_code=400)
+
+        @server.custom_route(
+            "/agents/permissions/requests/{request_id}/reject",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agents_reject_permission_request(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            req_id = request.path_params["request_id"]
+            body_json: Dict[str, Any] = {}
+            try:
+                body_json = await request.json()
+            except Exception:
+                pass
+            try:
+                resolved = permission_request_handler.reject_request(
+                    req_id,
+                    rejected_by=str(body_json.get("rejected_by") or "server"),
+                    reason=body_json.get("reason"),
+                )
+                return JSONResponse({"success": True, **resolved.to_dict()})
+            except KeyError as exc:
+                return JSONResponse({"error": str(exc), "success": False}, status_code=404)
+
+        @server.custom_route(
+            "/agents/{agent_id}/permissions", methods=["GET"], include_in_schema=False
+        )
+        async def _agent_get_permissions(request: Any) -> Any:
+            aid = request.path_params["agent_id"]
+            rec = onboarding_mgr.get_agent(aid)
+            if rec is None:
+                return JSONResponse(
+                    {"error": f"Agent '{aid}' not found.", "success": False},
+                    status_code=404,
+                )
+            return JSONResponse(
+                {
+                    "agent": rec.to_dict(include_token=False),
+                    "permissions": permissioning_mgr.get_permissions(aid),
+                }
+            )
+
+        @server.custom_route(
+            "/agents/{agent_id}/permissions/approve",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agent_approve_permissions(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            aid = request.path_params["agent_id"]
+            if onboarding_mgr.get_agent(aid) is None:
+                return JSONResponse(
+                    {"error": f"Agent '{aid}' not found.", "success": False},
+                    status_code=404,
+                )
+            body_json: Dict[str, Any] = {}
+            try:
+                body_json = await request.json()
+            except Exception:
+                pass
+            state = permissioning_mgr.approve_permissions(
+                aid,
+                permissions=body_json.get("permissions"),
+                approved_by=str(body_json.get("approved_by") or "server"),
+                note=body_json.get("note"),
+            )
+            return JSONResponse({"success": True, **state})
+
+        @server.custom_route(
+            "/agents/{agent_id}/permissions/add",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agent_add_permissions(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            aid = request.path_params["agent_id"]
+            if onboarding_mgr.get_agent(aid) is None:
+                return JSONResponse(
+                    {"error": f"Agent '{aid}' not found.", "success": False},
+                    status_code=404,
+                )
+            body_json = await request.json()
+            if body_json.get("all"):
+                state = permissioning_mgr.add_all_permissions(
+                    aid,
+                    added_by=str(body_json.get("added_by") or "server"),
+                    note=body_json.get("note"),
+                )
+            else:
+                state = permissioning_mgr.add_permissions(
+                    aid,
+                    body_json.get("permissions") or [],
+                    added_by=str(body_json.get("added_by") or "server"),
+                    note=body_json.get("note"),
+                )
+            return JSONResponse({"success": True, **state})
+
+        @server.custom_route(
+            "/agents/{agent_id}/permissions/add-all",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agent_add_all_permissions(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            aid = request.path_params["agent_id"]
+            if onboarding_mgr.get_agent(aid) is None:
+                return JSONResponse(
+                    {"error": f"Agent '{aid}' not found.", "success": False},
+                    status_code=404,
+                )
+            state = permissioning_mgr.add_all_permissions(aid)
+            return JSONResponse({"success": True, **state})
+
+        @server.custom_route(
+            "/agents/{agent_id}/permissions/remove",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agent_remove_permissions(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            aid = request.path_params["agent_id"]
+            if onboarding_mgr.get_agent(aid) is None:
+                return JSONResponse(
+                    {"error": f"Agent '{aid}' not found.", "success": False},
+                    status_code=404,
+                )
+            body_json = await request.json()
+            if body_json.get("all"):
+                state = permissioning_mgr.remove_all_permissions(
+                    aid,
+                    removed_by=str(body_json.get("removed_by") or "server"),
+                    note=body_json.get("note"),
+                )
+            else:
+                state = permissioning_mgr.remove_permissions(
+                    aid,
+                    body_json.get("permissions") or [],
+                    removed_by=str(body_json.get("removed_by") or "server"),
+                    note=body_json.get("note"),
+                )
+            return JSONResponse({"success": True, **state})
+
+        @server.custom_route(
+            "/agents/{agent_id}/permissions/remove-all",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agent_remove_all_permissions(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            aid = request.path_params["agent_id"]
+            if onboarding_mgr.get_agent(aid) is None:
+                return JSONResponse(
+                    {"error": f"Agent '{aid}' not found.", "success": False},
+                    status_code=404,
+                )
+            state = permissioning_mgr.remove_all_permissions(aid)
+            return JSONResponse({"success": True, **state})
+
+        @server.custom_route(
+            "/agents/{agent_id}/revoke",
+            methods=["POST"],
+            include_in_schema=False,
+        )
+        async def _agent_revoke(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            aid = request.path_params["agent_id"]
+            body_json: Dict[str, Any] = {}
+            try:
+                body_json = await request.json()
+            except Exception:
+                pass
+            try:
+                rec = onboarding_mgr.revoke_agent(aid, reason=body_json.get("reason"))
+                return JSONResponse({"success": True, **rec.to_dict(include_token=False)})
+            except KeyError as exc:
+                return JSONResponse({"error": str(exc), "success": False}, status_code=404)
+
+        if fe_auth_facade is not None:
+
+            @server.custom_route("/auth/providers", methods=["GET"], include_in_schema=False)
+            async def _auth_providers(_request: Any) -> Any:
+                assert fe_auth_config_manager is not None
+                return JSONResponse(fe_auth_config_manager.to_dict(redact_secrets=True))
+
+            @server.custom_route("/auth/oauth/authorize", methods=["GET"], include_in_schema=False)
+            async def _auth_oauth_authorize(request: Any) -> Any:
+                assert fe_auth_facade is not None
+                qp = dict(request.query_params)
+                try:
+                    info = fe_auth_facade.create_oauth_authorization_url(
+                        provider_id=qp.get("provider"),
+                        redirect_uri=qp.get("redirect_uri"),
+                        scope=qp.get("scope"),
+                        state=qp.get("state"),
+                    )
+                    return JSONResponse(info)
+                except FrontendAuthError as exc:
+                    return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+            @server.custom_route(
+                "/auth/oauth/callback", methods=["GET", "POST"], include_in_schema=False
+            )
+            async def _auth_oauth_callback(request: Any) -> Any:
+                assert fe_auth_facade is not None
+                payload: Dict[str, Any] = dict(request.query_params)
+                if request.method == "POST":
+                    try:
+                        payload.update(await request.json())
+                    except Exception:
+                        pass
+                try:
+                    sess = await fe_auth_facade.exchange_oauth_code(
+                        str(payload.get("code") or ""),
+                        state=payload.get("state"),
+                        redirect_uri=payload.get("redirect_uri"),
+                        code_verifier=payload.get("code_verifier"),
+                        provider_id=payload.get("provider"),
+                    )
+                    return JSONResponse(sess.to_dict(include_tokens=True))
+                except FrontendAuthError as exc:
+                    return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+            @server.custom_route("/auth/login", methods=["POST"], include_in_schema=False)
+            async def _auth_login(request: Any) -> Any:
+                assert fe_auth_facade is not None
+                try:
+                    body_json = await request.json()
+                except Exception:
+                    return JSONResponse(
+                        {"error": "Invalid JSON request body.", "success": False},
+                        status_code=400,
+                    )
+                try:
+                    sess = await fe_auth_facade.authenticate(body_json)
+                    return JSONResponse(sess.to_dict(include_tokens=True))
+                except FrontendAuthError as exc:
+                    return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+            @server.custom_route("/auth/refresh", methods=["POST"], include_in_schema=False)
+            async def _auth_refresh(request: Any) -> Any:
+                assert fe_auth_facade is not None
+                try:
+                    body_json = await request.json()
+                except Exception:
+                    return JSONResponse(
+                        {"error": "Invalid JSON request body.", "success": False},
+                        status_code=400,
+                    )
+                try:
+                    target = (
+                        fe_auth_facade.get_session(str(body_json["session_id"]))
+                        if body_json.get("session_id")
+                        else None
+                    ) or str(body_json.get("refresh_token") or "")
+                    sess = await fe_auth_facade.refresh_session(
+                        target,
+                        provider_id=body_json.get("provider"),
+                    )
+                    return JSONResponse(sess.to_dict(include_tokens=True))
+                except FrontendAuthError as exc:
+                    return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+            @server.custom_route("/auth/verify", methods=["POST"], include_in_schema=False)
+            async def _auth_verify(request: Any) -> Any:
+                assert fe_auth_facade is not None
+                auth_hdr = request.headers.get("authorization", "")
+                token_val = (
+                    auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                )
+                provider_id: Optional[str] = None
+                if not token_val:
+                    try:
+                        body_json = await request.json()
+                        token_val = str(
+                            body_json.get("access_token") or body_json.get("token") or ""
+                        )
+                        provider_id = body_json.get("provider")
+                    except Exception:
+                        pass
+                try:
+                    sess = await fe_auth_facade.verify_token(token_val, provider_id=provider_id)
+                    return JSONResponse({"valid": True, "session": sess.to_dict()})
+                except FrontendAuthError as exc:
+                    return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+            @server.custom_route("/auth/logout", methods=["POST"], include_in_schema=False)
+            async def _auth_logout(request: Any) -> Any:
+                assert fe_auth_facade is not None
+                body_json: Dict[str, Any] = {}
+                try:
+                    body_json = await request.json()
+                except Exception:
+                    pass
+                revoked = await fe_auth_facade.revoke(
+                    session_id=body_json.get("session_id"),
+                    access_token=body_json.get("access_token") or body_json.get("token"),
+                    provider_id=body_json.get("provider"),
+                )
+                return JSONResponse({"revoked": revoked, "success": True})
+
+    if hasattr(server, "resource"):
+        @server.resource("gateway://status")
+        def get_gateway_status() -> str:
+            """Live in-memory gateway metrics, active queue depths, and recent decisions."""
+            return json.dumps(mcp_gateway.db.stats(), indent=2)
+
+        @server.resource("gateway://config")
+        def get_gateway_config() -> str:
+            """Current gateway throttling, rate_limiting, and idempotency configuration."""
+            return json.dumps(gateway_config_manager.to_dict(), indent=2)
+
+        @server.resource("agents://registry")
+        def get_agents_registry() -> str:
+            """Onboarded agents, onboarding policy, and granted/pending permissions."""
+            return json.dumps(onboarding_mgr.summary(), indent=2)
+
+        @server.resource("agents://permission-requests")
+        def get_agent_permission_requests() -> str:
+            """All runtime permission requests handled by PermissionRequestHandler."""
+            return json.dumps(
+                [r.to_dict() for r in permission_request_handler.list_requests()],
+                indent=2,
+            )
+
+        @server.resource("observability://tool-calls")
+        def get_observability_tool_calls() -> str:
+            """Recent recorded MCP tool calls with inputs, outputs, errors, and server behaviour."""
+            return json.dumps(obs_mgr.db.query_tool_calls(limit=100), indent=2, default=str)
+
+        @server.resource("observability://system")
+        def get_observability_system() -> str:
+            """Live server memory, CPU, lead time, gateway, cache, DB, and failure events."""
+            return json.dumps(
+                {
+                    "server_status": obs_mgr.collect_server_status(),
+                    "recent_system_events": obs_mgr.db.query_system_events(limit=100),
+                },
+                indent=2,
+                default=str,
+            )
+
+        if fe_auth_facade is not None and fe_auth_config_manager is not None:
+
+            @server.resource("auth://frontend/config")
+            def get_frontend_auth_config() -> str:
+                """Secret-redacted frontend third-party authentication configuration."""
+                assert fe_auth_config_manager is not None
+                return fe_auth_config_manager.to_json(redact_secrets=True)
+
+            @server.resource("auth://frontend/status")
+            def get_frontend_auth_status() -> str:
+                """Active frontend authentication sessions and provider statistics."""
+                assert fe_auth_facade is not None
+                return json.dumps(fe_auth_facade.stats(), indent=2)
+
+    if (
+        fe_auth_facade is not None
+        and fe_auth_config_manager is not None
+        and fe_auth_config_manager.expose_mcp_tools
+    ):
+
+        @server.tool(
+            name="frontend_auth_login",
+            description=(
+                "Authenticate against a configured third-party authentication provider "
+                "(via id_password, oauth2, or bearer_token) to obtain an MCP session_id "
+                "and access_token for subsequent tool calls."
+            ),
+        )
+        async def frontend_auth_login(
+            auth_input: Dict[str, Any],
+            provider: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            assert fe_auth_facade is not None
+            try:
+                sess = await fe_auth_facade.authenticate(auth_input, provider_id=provider)
+                return {"success": True, **sess.to_dict(include_tokens=True)}
+            except FrontendAuthError as exc:
+                return _format_frontend_auth_error(exc)
+
+        @server.tool(
+            name="frontend_auth_oauth_url",
+            description="Generate an OAuth2 authorization URL (+ optional PKCE) for a configured provider.",
+        )
+        async def frontend_auth_oauth_url(
+            provider: Optional[str] = None,
+            redirect_uri: Optional[str] = None,
+            scope: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            assert fe_auth_facade is not None
+            try:
+                return {
+                    "success": True,
+                    **fe_auth_facade.create_oauth_authorization_url(
+                        provider_id=provider,
+                        redirect_uri=redirect_uri,
+                        scope=scope,
+                    ),
+                }
+            except FrontendAuthError as exc:
+                return _format_frontend_auth_error(exc)
+
+        @server.tool(
+            name="frontend_auth_logout",
+            description="Revoke an active frontend third-party authentication session.",
+        )
+        async def frontend_auth_logout(
+            session_id: Optional[str] = None,
+            access_token: Optional[str] = None,
+            provider: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            assert fe_auth_facade is not None
+            revoked = await fe_auth_facade.revoke(
+                session_id=session_id,
+                access_token=access_token,
+                provider_id=provider,
+            )
+            return {"success": True, "revoked": revoked}
+
+    if onboarding_mgr.policy.expose_mcp_tools:
+
+        @server.tool(
+            name="onboard_agent",
+            description=(
+                "Validate and onboard an AI agent onto the MCP server using its agent_identity "
+                "(agent_provider, agent_author_organization, agent_role, agent_client, endpoints, "
+                "agent_ip_address, agent_primary_language, agent_llm, agent_name)."
+            ),
+        )
+        async def onboard_agent_tool(
+            agent_identity: Dict[str, Any],
+        ) -> Dict[str, Any]:
+            _, _, req_ip = _extract_agent_credentials()
+            res = onboarding_mgr.onboard_agent(agent_identity, client_ip=req_ip)
+            return res.to_dict(include_token=True)
+
+        @server.tool(
+            name="request_agent_permissions",
+            description=(
+                "Request additional endpoint or tool permissions for an onboarded agent "
+                "via PermissionRequestHandler."
+            ),
+        )
+        async def request_agent_permissions_tool(
+            agent_id: str,
+            permissions: List[str],
+            reason: Optional[str] = None,
+            agent_token: Optional[str] = None,
+        ) -> Dict[str, Any]:
+            try:
+                req = permission_request_handler.submit_request(
+                    agent_id,
+                    permissions,
+                    reason=reason,
+                    agent_token=agent_token,
+                )
+                return {"success": True, **req.to_dict()}
+            except (PermissionError, ValueError) as exc:
+                return {"success": False, "error": str(exc)}
+
+    @server.tool(
+        name="list_tools",
+        description=(
+            "Retrieve the full list of tools from a database or local JSON file. "
+            "Returns a dict containing 'tools' (list of dicts with name, description, method, url, "
+            "auth_method, input, output, annotations), 'total', and 'offset'."
+        ),
+    )
+    async def list_tools(
+        limit: Optional[int] = None,
+        offset: int = 0,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Args:
+            limit: Maximum number of tools to return (None returns all).
+            offset: Starting index for pagination (default: 0).
+            frontend_auth: Optional third-party frontend authentication credentials/session.
+            agent_context: Optional dict with 'agent_id' and 'agent_token' for onboarded agent checks.
+        """
+        t0 = time.perf_counter()
+        aid, atok, aip = _extract_agent_credentials(agent_context=agent_context)
+        if fe_auth_facade is not None:
+            try:
+                fe_sess = await fe_auth_facade.authenticate_tool_call(
+                    "list_tools", frontend_auth=frontend_auth
+                )
+            except FrontendAuthError as exc:
+                err_out = _format_frontend_auth_error(exc)
+                obs_mgr.record_tool_call(
+                    tool_name="list_tools",
+                    http_method="MCP",
+                    ip=aip,
+                    agent_id=aid,
+                    input_params={"limit": limit, "offset": offset},
+                    output_params=err_out,
+                    status_code=err_out.get("status_code", 401),
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code=err_out.get("error_code"),
+                    error_message=err_out.get("error"),
+                    own_behaviour={"decision": "refused_frontend_auth"},
+                )
+                return err_out
+        else:
+            fe_sess = None
+        perm_check = permission_controller.check_request(
+            agent_id=aid,
+            agent_token=atok,
+            client_ip=aip,
+            tool_name="list_tools",
+        )
+        if not perm_check.allowed:
+            err_out = _format_permission_error(perm_check)
+            obs_mgr.record_tool_call(
+                tool_name="list_tools",
+                http_method="MCP",
+                ip=aip,
+                agent_id=aid,
+                user_id=fe_sess.user_id if fe_sess else None,
+                session_id=fe_sess.session_id if fe_sess else None,
+                input_params={"limit": limit, "offset": offset},
+                output_params=err_out,
+                status_code=err_out.get("status_code", 403),
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code=perm_check.reason,
+                error_message=err_out.get("error"),
+                own_behaviour={"decision": "refused_agent_permission", "reason": perm_check.reason},
+            )
+            return err_out
+        try:
+            raw = tool_registry.list(limit=limit, offset=offset)
+        except Exception as exc:
+            obs_mgr.record_system_event(
+                SystemEventCategory.DATABASE_FAILURE,
+                f"ToolRegistry.list failure: {exc}",
+                severity=EventSeverity.CRITICAL,
+                component="tool_registry",
+                agent_id=aid,
+            )
+            raise
+        out = {
+            "tools": [_format_tool_entry(t) for t in raw.get("tools", [])],
+            "total": raw.get("total", 0),
+            "offset": raw.get("offset", offset),
+        }
+        obs_mgr.record_tool_call(
+            tool_name="list_tools",
+            http_method="MCP",
+            ip=aip,
+            agent_id=aid,
+            user_id=fe_sess.user_id if fe_sess else None,
+            session_id=fe_sess.session_id if fe_sess else None,
+            input_params={"limit": limit, "offset": offset},
+            output_params={"total": out["total"], "offset": out["offset"], "returned": len(out["tools"])},
+            status_code=200,
+            success=True,
+            lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+            own_behaviour={"decision": "local_registry_query", "registry_source": tool_registry.source},
+        )
+        return out
+
+    @server.tool(
+        name="filter_tools",
+        description=(
+            "Filter tools from a database or local JSON file by name, auth requirement, "
+            "input parameter names, or annotations. "
+            "Returns a dict containing 'tools' (list of dicts with name, description, method, url, "
+            "auth_method, input, output, annotations), 'total', and 'offset'."
+        ),
+    )
+    async def filter_tools(
+        name: Optional[str] = None,
+        auth: Optional[bool] = None,
+        params: Optional[List[str]] = None,
+        annotations: Optional[Dict[str, Any]] = None,
+        tags: Optional[Union[str, List[str]]] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Args:
+            name: Case-insensitive substring matched against tool name.
+            auth: Filter by whether the tool has API key/secret credentials configured.
+            params: List of parameter names that must all exist in the tool's input schema.
+            annotations: Dict of annotation key/value pairs that must match tool annotations (e.g. {"readOnlyHint": True}).
+            tags: Optional comma-separated string or list of tags that must appear in identity.tags.
+            limit: Maximum number of matching tools to return.
+            offset: Starting index for pagination (default: 0).
+            frontend_auth: Optional third-party frontend authentication credentials/session.
+            agent_context: Optional dict with 'agent_id' and 'agent_token' for onboarded agent checks.
+        """
+        t0 = time.perf_counter()
+        aid, atok, aip = _extract_agent_credentials(agent_context=agent_context)
+        flt_inputs = {
+            "name": name,
+            "auth": auth,
+            "params": params,
+            "annotations": annotations,
+            "tags": tags,
+            "limit": limit,
+            "offset": offset,
+        }
+        if fe_auth_facade is not None:
+            try:
+                fe_sess = await fe_auth_facade.authenticate_tool_call(
+                    "filter_tools", frontend_auth=frontend_auth
+                )
+            except FrontendAuthError as exc:
+                err_out = _format_frontend_auth_error(exc)
+                obs_mgr.record_tool_call(
+                    tool_name="filter_tools",
+                    http_method="MCP",
+                    ip=aip,
+                    agent_id=aid,
+                    input_params=flt_inputs,
+                    output_params=err_out,
+                    status_code=err_out.get("status_code", 401),
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code=err_out.get("error_code"),
+                    error_message=err_out.get("error"),
+                    own_behaviour={"decision": "refused_frontend_auth"},
+                )
+                return err_out
+        else:
+            fe_sess = None
+        perm_check = permission_controller.check_request(
+            agent_id=aid,
+            agent_token=atok,
+            client_ip=aip,
+            tool_name="filter_tools",
+        )
+        if not perm_check.allowed:
+            err_out = _format_permission_error(perm_check)
+            obs_mgr.record_tool_call(
+                tool_name="filter_tools",
+                http_method="MCP",
+                ip=aip,
+                agent_id=aid,
+                user_id=fe_sess.user_id if fe_sess else None,
+                session_id=fe_sess.session_id if fe_sess else None,
+                input_params=flt_inputs,
+                output_params=err_out,
+                status_code=err_out.get("status_code", 403),
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code=perm_check.reason,
+                error_message=err_out.get("error"),
+                own_behaviour={"decision": "refused_agent_permission", "reason": perm_check.reason},
+            )
+            return err_out
+        try:
+            raw = tool_registry.filter(
+                name=name,
+                auth=auth,
+                params=params,
+                annotations=annotations,
+                tags=tags,
+                limit=limit,
+                offset=offset,
+            )
+        except Exception as exc:
+            obs_mgr.record_system_event(
+                SystemEventCategory.DATABASE_FAILURE,
+                f"ToolRegistry.filter failure: {exc}",
+                severity=EventSeverity.CRITICAL,
+                component="tool_registry",
+                agent_id=aid,
+            )
+            raise
+        out = {
+            "tools": [_format_tool_entry(t) for t in raw.get("tools", [])],
+            "total": raw.get("total", 0),
+            "offset": raw.get("offset", offset),
+        }
+        obs_mgr.record_tool_call(
+            tool_name="filter_tools",
+            http_method="MCP",
+            ip=aip,
+            agent_id=aid,
+            user_id=fe_sess.user_id if fe_sess else None,
+            session_id=fe_sess.session_id if fe_sess else None,
+            input_params=flt_inputs,
+            output_params={"total": out["total"], "offset": out["offset"], "returned": len(out["tools"])},
+            status_code=200,
+            success=True,
+            lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+            own_behaviour={"decision": "local_registry_query", "registry_source": tool_registry.source},
+        )
+        return out
+
+    @server.tool(
+        name="search_tools",
+        description=(
+            "Search tools matching a text or semantic query from a database or local JSON file. "
+            "Returns a dict containing 'tools' (list of dicts with name, description, method, url, "
+            "auth_method, input, output, annotations) and 'total'."
+        ),
+    )
+    async def search_tools(
+        query: str,
+        limit: int = 10,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Args:
+            query: Search query matched against tool names/descriptions (or pgvector embeddings).
+            limit: Maximum number of matching tools to return (default: 10).
+            frontend_auth: Optional third-party frontend authentication credentials/session.
+            agent_context: Optional dict with 'agent_id' and 'agent_token' for onboarded agent checks.
+        """
+        t0 = time.perf_counter()
+        aid, atok, aip = _extract_agent_credentials(agent_context=agent_context)
+        if fe_auth_facade is not None:
+            try:
+                fe_sess = await fe_auth_facade.authenticate_tool_call(
+                    "search_tools", frontend_auth=frontend_auth
+                )
+            except FrontendAuthError as exc:
+                err_out = _format_frontend_auth_error(exc)
+                obs_mgr.record_tool_call(
+                    tool_name="search_tools",
+                    http_method="MCP",
+                    ip=aip,
+                    agent_id=aid,
+                    input_params={"query": query, "limit": limit},
+                    output_params=err_out,
+                    status_code=err_out.get("status_code", 401),
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code=err_out.get("error_code"),
+                    error_message=err_out.get("error"),
+                    own_behaviour={"decision": "refused_frontend_auth"},
+                )
+                return err_out
+        else:
+            fe_sess = None
+        perm_check = permission_controller.check_request(
+            agent_id=aid,
+            agent_token=atok,
+            client_ip=aip,
+            tool_name="search_tools",
+        )
+        if not perm_check.allowed:
+            err_out = _format_permission_error(perm_check)
+            obs_mgr.record_tool_call(
+                tool_name="search_tools",
+                http_method="MCP",
+                ip=aip,
+                agent_id=aid,
+                user_id=fe_sess.user_id if fe_sess else None,
+                session_id=fe_sess.session_id if fe_sess else None,
+                input_params={"query": query, "limit": limit},
+                output_params=err_out,
+                status_code=err_out.get("status_code", 403),
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code=perm_check.reason,
+                error_message=err_out.get("error"),
+                own_behaviour={"decision": "refused_agent_permission", "reason": perm_check.reason},
+            )
+            return err_out
+        try:
+            raw = tool_registry.search(query=query, limit=limit)
+        except Exception as exc:
+            obs_mgr.record_system_event(
+                SystemEventCategory.DATABASE_FAILURE,
+                f"ToolRegistry.search failure: {exc}",
+                severity=EventSeverity.CRITICAL,
+                component="tool_registry",
+                agent_id=aid,
+            )
+            raise
+        formatted = [_format_tool_entry(t) for t in raw.get("tools", [])]
+        out = {
+            "tools": formatted,
+            "total": len(formatted),
+        }
+        obs_mgr.record_tool_call(
+            tool_name="search_tools",
+            http_method="MCP",
+            ip=aip,
+            agent_id=aid,
+            user_id=fe_sess.user_id if fe_sess else None,
+            session_id=fe_sess.session_id if fe_sess else None,
+            input_params={"query": query, "limit": limit},
+            output_params={"total": out["total"]},
+            status_code=200,
+            success=True,
+            lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+            own_behaviour={"decision": "local_registry_query", "registry_source": tool_registry.source},
+        )
+        return out
+
+    @server.tool(
+        name="call_api",
+        description=(
+            "Scalable tool to call any external API endpoint. "
+            "Supports various HTTP methods, headers, query parameters, JSON bodies, "
+            "gateway throttling/rate-limiting/idempotency, and automatic OAuth2 Bearer "
+            "token management or explicit auth_config."
+        ),
+    )
+    async def call_api(
+        method: str,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        body: Optional[Union[Dict[str, Any], List[Any]]] = None,
+        auth_config: Optional[Dict[str, str]] = None,
+        gateway_context: Optional[Dict[str, Any]] = None,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+        schema_control: Optional[Union[bool, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Args:
+            method: HTTP method (GET, POST, PUT, DELETE, PATCH, etc.).
+            url: Full destination URL or path relative to api_base_url.
+            headers: Optional dictionary of HTTP headers.
+            params: Optional query parameters.
+            body: Optional JSON body for POST/PUT/PATCH.
+            auth_config: Optional dict with 'type' (bearer, basic, custom, oauth2, none),
+                'key', and optionally 'secret'. When omitted and OAuth2 credentials are
+                configured on the server, OAuth2 Bearer token management is applied automatically.
+            gateway_context: Optional dict with 'user_id', 'ip'/'client_ip', 'session_id',
+                and/or 'idempotency_key' for gateway policy evaluation.
+            frontend_auth: Optional dict supplying third-party authentication credentials,
+                OAuth2 parameters, Bearer token, or `session_id` when frontend authentication
+                is configured on the server.
+            agent_context: Optional dict with 'agent_id' and 'agent_token' for checking
+                agent onboarding and endpoint permissions via PermissionController.
+            schema_control: Optional bool (enable/disable) or schema dict overriding tool
+                input validation rules.
+        """
+        t0 = time.perf_counter()
+        target_url = url
+        if not target_url.startswith(("http://", "https://")) and api_base_url:
+            target_url = f"{api_base_url.rstrip('/')}/{target_url.lstrip('/')}"
+        raw_obs_inputs: Dict[str, Any] = {}
+        if params is not None:
+            raw_obs_inputs["params"] = params
+        if body is not None:
+            raw_obs_inputs["body"] = body
+
+        aid_pre, _, aip_pre = _extract_agent_credentials(
+            agent_context=agent_context,
+            gateway_context=gateway_context,
+            headers=headers,
+        )
+        obs_org = obs_mgr.resolve_organization_id(
+            agent_id=aid_pre,
+            gateway_context=gateway_context,
+        )
+        obs_msg_id = (
+            str(gateway_context["message_id"])
+            if isinstance(gateway_context, dict) and gateway_context.get("message_id")
+            else None
+        )
+        obs_tc_id = (
+            str(gateway_context["unique_tool_call_id"])
+            if isinstance(gateway_context, dict) and gateway_context.get("unique_tool_call_id")
+            else None
+        )
+
+        fe_session: Optional[AuthSession] = None
+        if fe_auth_facade is not None:
+            try:
+                fe_session = await fe_auth_facade.authenticate_tool_call(
+                    "call_api",
+                    frontend_auth=frontend_auth,
+                    headers=headers,
+                    gateway_context=gateway_context,
+                )
+            except FrontendAuthError as exc:
+                err_out = _format_frontend_auth_error(exc)
+                obs_mgr.record_tool_call(
+                    tool_name="call_api",
+                    http_method=method,
+                    http_url=target_url,
+                    http_headers=headers,
+                    ip=aip_pre,
+                    agent_id=aid_pre,
+                    organization_id=obs_org,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=raw_obs_inputs,
+                    output_params=err_out,
+                    status_code=err_out.get("status_code", 401),
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code=err_out.get("error_code"),
+                    error_message=err_out.get("error"),
+                    own_behaviour={"decision": "refused_frontend_auth"},
+                )
+                return err_out
+
+        eff_gateway_context = _enrich_gateway_context_from_session(gateway_context, fe_session)
+
+        gw_request = mcp_gateway.capture_request(
+            method=method,
+            url=target_url,
+            headers=headers,
+            params=params,
+            body=body,
+            gateway_context=eff_gateway_context,
+        )
+
+        aid, atok, aip = _extract_agent_credentials(
+            agent_context=agent_context,
+            gateway_context=eff_gateway_context,
+            headers=headers,
+        )
+        obs_org = obs_mgr.resolve_organization_id(
+            agent_id=aid,
+            gateway_context=eff_gateway_context,
+        )
+        perm_check = permission_controller.check_request(
+            gw_request,
+            agent_id=aid,
+            agent_token=atok,
+            client_ip=aip or gw_request.ip,
+        )
+        if not perm_check.allowed:
+            err_out = _format_permission_error(perm_check)
+            obs_mgr.record_tool_call(
+                tool_name="call_api",
+                http_method=method,
+                http_url=target_url,
+                http_headers=headers,
+                ip=gw_request.ip,
+                agent_id=aid,
+                organization_id=obs_org,
+                user_id=gw_request.user_id,
+                session_id=gw_request.session_id,
+                message_id=obs_msg_id,
+                unique_tool_call_id=obs_tc_id,
+                input_params=raw_obs_inputs,
+                output_params=err_out,
+                status_code=err_out.get("status_code", 403),
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code=perm_check.reason,
+                error_message=err_out.get("error"),
+                own_behaviour={"decision": "refused_agent_permission", "reason": perm_check.reason},
+            )
+            return err_out
+
+        sc_res = sc_controller.validate_call_api(
+            method=method,
+            url=target_url,
+            params=params,
+            body=body,
+            schema_control=schema_control,
+        )
+        if not sc_res.valid:
+            err_out = sc_res.to_error_response()
+            obs_mgr.record_tool_call(
+                tool_name=sc_res.tool_name or "call_api",
+                http_method=method,
+                http_url=target_url,
+                http_headers=headers,
+                ip=gw_request.ip,
+                agent_id=aid,
+                organization_id=obs_org,
+                user_id=gw_request.user_id,
+                session_id=gw_request.session_id,
+                message_id=obs_msg_id,
+                unique_tool_call_id=obs_tc_id,
+                input_params=raw_obs_inputs,
+                output_params=err_out,
+                status_code=400,
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code="schema_validation_failed",
+                error_message=err_out.get("error"),
+                own_behaviour={
+                    "decision": "refused_schema_validation",
+                    "violations": err_out.get("violations", []),
+                },
+            )
+            return err_out
+
+        retried_401 = False
+
+        async def _do_call_api() -> Dict[str, Any]:
+            nonlocal retried_401
+            auth_type = (
+                auth_config.get("type", "").lower()
+                if auth_config and auth_config.get("type")
+                else None
+            )
+            api_key = auth_config.get("key") if auth_config else None
+            api_secret = auth_config.get("secret") if auth_config else None
+            used_managed_token = False
+
+            if auth_type == "none":
+                auth_type = None
+                api_key = None
+                api_secret = None
+            elif api_key:
+                auth_type = auth_type or "bearer"
+            elif auth_type in ("oauth2", "token", "bearer") or (
+                auth_config is None and oauth_configured
+            ):
+                api_key = await token_manager.get_access_token()
+                auth_type = "bearer"
+                used_managed_token = True
+            elif (
+                auth_config is None
+                and fe_session is not None
+                and fe_auth_config_manager is not None
+                and fe_auth_config_manager.providers[fe_session.provider_id].workflow.propagate_token_to_backend
+            ):
+                api_key = fe_session.access_token
+                auth_type = "bearer"
+
+            resp = await proxy.execute_request(
+                method=method,
+                url=target_url,
+                headers=headers,
+                params=params,
+                json_data=body,
+                auth_type=auth_type,
+                api_key=api_key,
+                api_secret=api_secret,
+            )
+
+            # Automatic 401 token invalidation and renewal retry
+            if used_managed_token and resp.get("status_code") == 401:
+                retried_401 = True
+                logger.warning(
+                    "Received HTTP 401 on %s; invalidating OAuth2 token and retrying.",
+                    target_url,
+                )
+                token_manager.invalidate()
+                refreshed_token = await token_manager.get_access_token(force_refresh=True)
+                resp = await proxy.execute_request(
+                    method=method,
+                    url=target_url,
+                    headers=headers,
+                    params=params,
+                    json_data=body,
+                    auth_type="bearer",
+                    api_key=refreshed_token,
+                    api_secret=None,
+                )
+
+            return resp
+
+        final_resp = await mcp_gateway.execute(gw_request, _do_call_api)
+        gw_meta = final_resp.get("gateway") if isinstance(final_resp.get("gateway"), dict) else {}
+        status_code_val = int(final_resp.get("status_code", 200))
+        ok_flag = bool(final_resp.get("success", status_code_val < 400))
+        if status_code_val == 429:
+            decision_label = (
+                "denied_throttling_429"
+                if gw_meta.get("policy") == "throttling"
+                else "denied_rate_limit_429"
+            )
+        elif gw_meta.get("idempotent_replayed") or gw_meta.get("idempotent_cached"):
+            decision_label = "replayed_idempotent_cache"
+        elif retried_401:
+            decision_label = "retried_after_401_token_refresh"
+        else:
+            decision_label = "executed_upstream"
+
+        obs_mgr.record_tool_call(
+            tool_name="call_api",
+            http_method=method,
+            http_url=target_url,
+            http_headers=headers,
+            ip=gw_request.ip,
+            agent_id=aid,
+            organization_id=obs_org,
+            user_id=gw_request.user_id,
+            session_id=gw_request.session_id,
+            message_id=obs_msg_id,
+            unique_tool_call_id=obs_tc_id,
+            input_params=raw_obs_inputs,
+            output_params=final_resp.get("data"),
+            status_code=status_code_val,
+            success=ok_flag,
+            lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+            error_code=(
+                f"gateway_{gw_meta.get('policy')}"
+                if status_code_val == 429 and gw_meta.get("policy")
+                else ("upstream_error" if not ok_flag else None)
+            ),
+            error_message=final_resp.get("error"),
+            own_behaviour={
+                "decision": decision_label,
+                "retried_backend_401": retried_401,
+                "schema_validated": not sc_res.skipped,
+                "gateway": gw_meta,
+            },
+        )
+        return final_resp
+
+    async def call_from_config(
+        config: Optional[Union[Dict[str, Any], str, List[Any]]] = None,
+        inputs: Optional[Dict[str, Any]] = None,
+        tool_name: Optional[str] = None,
+        gateway_context: Optional[Dict[str, Any]] = None,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+        schema_control: Optional[Union[bool, Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """
+        Executes the API call described in a JSON configuration or in the server's ToolRegistry.
+
+        Args:
+            config: Dict, list, JSON string, or file path to JSON configuration. If omitted,
+                looks up `tool_name` in the server's loaded ToolRegistry.
+            inputs: Optional dictionary of input parameters for the tool.
+            tool_name: Optional tool name if config or registry contains multiple tools.
+            gateway_context: Optional dict with 'user_id', 'ip'/'client_ip', 'session_id',
+                and/or 'idempotency_key' for gateway policy evaluation.
+            frontend_auth: Optional dict supplying third-party authentication credentials,
+                OAuth2 parameters, Bearer token, or `session_id`.
+            agent_context: Optional dict with 'agent_id' and 'agent_token' for checking
+                agent onboarding and permissions via PermissionController.
+            schema_control: Optional bool (enable/disable) or schema dict overriding tool
+                input validation rules.
+            **kwargs: Additional input values.
+        """
+        t0 = time.perf_counter()
+        call_kwargs = dict(kwargs)
+        explicit_user_id = call_kwargs.pop("user_id", None)
+        explicit_ip = call_kwargs.pop("client_ip", None)
+        explicit_session_id = call_kwargs.pop("session_id", None)
+        explicit_idem_key = call_kwargs.pop("idempotency_key", None)
+        explicit_agent_id = call_kwargs.pop("agent_id", None)
+        explicit_agent_token = call_kwargs.pop("agent_token", None)
+        obs_ctx = call_kwargs.pop("observability_context", None)
+        explicit_org_id = call_kwargs.pop("organization_id", None) or call_kwargs.pop("org_id", None)
+        explicit_msg_id = call_kwargs.pop("message_id", None)
+        explicit_tc_id = call_kwargs.pop("unique_tool_call_id", None) or call_kwargs.pop("tool_call_id", None)
+        if isinstance(obs_ctx, dict):
+            explicit_org_id = explicit_org_id or obs_ctx.get("organization_id") or obs_ctx.get("org_id")
+            explicit_msg_id = explicit_msg_id or obs_ctx.get("message_id")
+            explicit_tc_id = explicit_tc_id or obs_ctx.get("unique_tool_call_id") or obs_ctx.get("tool_call_id")
+        if isinstance(gateway_context, dict):
+            explicit_msg_id = explicit_msg_id or gateway_context.get("message_id")
+            explicit_tc_id = (
+                explicit_tc_id
+                or gateway_context.get("unique_tool_call_id")
+                or gateway_context.get("tool_call_id")
+            )
+        obs_msg_id = str(explicit_msg_id) if explicit_msg_id else None
+        obs_tc_id = str(explicit_tc_id) if explicit_tc_id else None
+
+        aid_pre, _, aip_pre = _extract_agent_credentials(
+            agent_context=agent_context,
+            gateway_context=gateway_context,
+            headers=None,
+        )
+        obs_org = obs_mgr.resolve_organization_id(
+            explicit_org_id=str(explicit_org_id) if explicit_org_id else None,
+            agent_id=explicit_agent_id or aid_pre,
+            gateway_context=gateway_context,
+        )
+
+        effective_config: Union[Dict[str, Any], str, List[Any]]
+        if config is None:
+            if not tool_registry.tools:
+                err_out = {
+                    "status_code": 400,
+                    "http_code": 400,
+                    "error": "No config provided and ToolRegistry is empty.",
+                    "data": None,
+                    "result": None,
+                    "headers": {},
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name=tool_name or "call_from_config",
+                    http_method="MCP",
+                    http_url="mcp://tools/call_from_config",
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=dict(inputs or {}),
+                    output_params=err_out,
+                    status_code=400,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="empty_tool_registry",
+                    error_message=err_out["error"],
+                    own_behaviour={"decision": "refused_empty_registry"},
+                )
+                return err_out
+            effective_config = {"tools": tool_registry.tools}
+        else:
+            effective_config = config
+
+        try:
+            parsed_cfg = parse_config(effective_config)
+            resolved_tool_def = extract_tool_def(parsed_cfg, tool_name=tool_name)
+        except Exception as exc:
+            err_out = {
+                "status_code": 400,
+                "http_code": 400,
+                "error": str(exc),
+                "data": None,
+                "result": None,
+                "headers": {},
+                "success": False,
+            }
+            obs_mgr.record_tool_call(
+                tool_name=tool_name or "call_from_config",
+                http_method="MCP",
+                http_url="mcp://tools/call_from_config",
+                ip=explicit_ip or aip_pre,
+                agent_id=explicit_agent_id or aid_pre,
+                organization_id=obs_org,
+                user_id=explicit_user_id,
+                session_id=explicit_session_id,
+                message_id=obs_msg_id,
+                unique_tool_call_id=obs_tc_id,
+                input_params=dict(inputs or {}),
+                output_params=err_out,
+                status_code=400,
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code="invalid_tool_config",
+                error_message=str(exc),
+                own_behaviour={"decision": "refused_invalid_config"},
+            )
+            return err_out
+
+        ident = resolved_tool_def.get("identity", {})
+        conn = resolved_tool_def.get("connection", {})
+        data_block = resolved_tool_def.get("data", {})
+        resolved_tool_name = ident.get("name") or tool_name
+        method = str(conn.get("method", "GET")).upper()
+        url_template = str(conn.get("url", ""))
+        tool_headers = dict(conn.get("headers") or {})
+
+        fe_session: Optional[AuthSession] = None
+        if fe_auth_facade is not None:
+            try:
+                fe_session = await fe_auth_facade.authenticate_tool_call(
+                    resolved_tool_name or "call_from_config",
+                    frontend_auth=frontend_auth,
+                    headers=tool_headers,
+                    gateway_context=gateway_context,
+                )
+            except FrontendAuthError as exc:
+                err_out = _format_frontend_auth_error(exc)
+                obs_mgr.record_tool_call(
+                    tool_name=resolved_tool_name or "call_from_config",
+                    http_method=method,
+                    http_url=url_template,
+                    http_headers=tool_headers,
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=dict(inputs or {}),
+                    output_params=err_out,
+                    status_code=err_out.get("status_code", 401),
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code=err_out.get("error_code"),
+                    error_message=err_out.get("error"),
+                    own_behaviour={"decision": "refused_frontend_auth"},
+                )
+                return err_out
+
+        eff_gateway_context = _enrich_gateway_context_from_session(gateway_context, fe_session)
+
+        tool_mapping = (
+            {str(k): str(v) for k, v in data_block["mapping"].items()}
+            if isinstance(data_block.get("mapping"), dict)
+            else {}
+        )
+        input_schema_keys = (
+            set(data_block["input"].keys())
+            if isinstance(data_block.get("input"), dict)
+            else set()
+        )
+        path_placeholder_set = set(extract_url_placeholders(url_template))
+        internal_strip = {
+            ik
+            for ik in INTERNAL_CONTEXT_KEYS
+            if ik not in input_schema_keys
+            and ik not in path_placeholder_set
+            and tool_mapping.get(ik) not in input_schema_keys
+            and tool_mapping.get(ik) not in path_placeholder_set
+        }
+        user_call_kwargs = {
+            k: v for k, v in call_kwargs.items() if k not in internal_strip
+        }
+        merged_inputs = aggregate_tool_inputs(
+            parsed_cfg,
+            resolved_tool_def,
+            inputs=inputs,
+            kwargs=user_call_kwargs,
+        )
+
+        resolved_http_url, _, _, _ = interpolate_url_placeholders(
+            url_template,
+            merged_inputs,
+            mapping=tool_mapping,
+            encode=True,
+        )
+
+        gw_request = mcp_gateway.capture_request(
+            method=method,
+            url=resolved_http_url,
+            tool_name=resolved_tool_name,
+            url_template=url_template,
+            headers=tool_headers,
+            inputs=merged_inputs,
+            user_id=explicit_user_id,
+            client_ip=explicit_ip,
+            session_id=explicit_session_id,
+            idempotency_key=explicit_idem_key,
+            gateway_context=eff_gateway_context,
+            tool_def=resolved_tool_def,
+        )
+
+        aid, atok, aip = _extract_agent_credentials(
+            agent_context=agent_context,
+            gateway_context=eff_gateway_context,
+            headers=tool_headers,
+        )
+        eff_agent_id = explicit_agent_id or aid
+        obs_org = obs_mgr.resolve_organization_id(
+            explicit_org_id=str(explicit_org_id) if explicit_org_id else None,
+            agent_id=eff_agent_id,
+            gateway_context=eff_gateway_context,
+        )
+        perm_check = permission_controller.check_request(
+            gw_request,
+            agent_id=eff_agent_id,
+            agent_token=explicit_agent_token or atok,
+            client_ip=explicit_ip or aip or gw_request.ip,
+        )
+        if not perm_check.allowed:
+            err_out = _format_permission_error(perm_check)
+            obs_mgr.record_tool_call(
+                tool_name=resolved_tool_name or "call_from_config",
+                http_method=method,
+                http_url=gw_request.url or url_template,
+                http_headers=tool_headers,
+                ip=gw_request.ip,
+                agent_id=eff_agent_id,
+                organization_id=obs_org,
+                user_id=gw_request.user_id,
+                session_id=gw_request.session_id,
+                message_id=obs_msg_id,
+                unique_tool_call_id=obs_tc_id,
+                input_params=merged_inputs,
+                output_params=err_out,
+                status_code=err_out.get("status_code", 403),
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code=perm_check.reason,
+                error_message=err_out.get("error"),
+                own_behaviour={"decision": "refused_agent_permission", "reason": perm_check.reason},
+            )
+            return err_out
+
+        sc_res = sc_controller.validate_call_from_config(
+            resolved_tool_def,
+            merged_inputs,
+            schema_control=schema_control,
+        )
+        if not sc_res.valid:
+            err_out = sc_res.to_error_response()
+            obs_mgr.record_tool_call(
+                tool_name=resolved_tool_name or "call_from_config",
+                http_method=method,
+                http_url=gw_request.url or url_template,
+                http_headers=tool_headers,
+                ip=gw_request.ip,
+                agent_id=eff_agent_id,
+                organization_id=obs_org,
+                user_id=gw_request.user_id,
+                session_id=gw_request.session_id,
+                message_id=obs_msg_id,
+                unique_tool_call_id=obs_tc_id,
+                input_params=merged_inputs,
+                output_params=err_out,
+                status_code=400,
+                success=False,
+                lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                error_code="schema_validation_failed",
+                error_message=err_out.get("error"),
+                own_behaviour={
+                    "decision": "refused_schema_validation",
+                    "violations": err_out.get("violations", []),
+                },
+            )
+            return err_out
+        if schema_control is not None:
+            call_kwargs["schema_control"] = schema_control
+
+        retried_401 = False
+
+        async def _do_call_from_config() -> Dict[str, Any]:
+            nonlocal retried_401
+            local_kwargs = dict(call_kwargs)
+            used_managed_token = False
+
+            if oauth_configured and not any(
+                k in local_kwargs for k in ("token", "auth_token", "bearer_token")
+            ):
+                try:
+                    if get_tool_auth_info(resolved_tool_def)["mechanism"] == "token":
+                        local_kwargs["token"] = await token_manager.get_access_token()
+                        used_managed_token = True
+                except Exception:
+                    pass
+            elif (
+                fe_session is not None
+                and fe_auth_config_manager is not None
+                and fe_auth_config_manager.providers[fe_session.provider_id].workflow.propagate_token_to_backend
+                and not any(k in local_kwargs for k in ("token", "auth_token", "bearer_token"))
+            ):
+                local_kwargs["token"] = fe_session.access_token
+
+            resp = await proxy.execute_from_config(
+                config=effective_config,
+                inputs=inputs,
+                tool_name=tool_name,
+                **local_kwargs,
+            )
+
+            if used_managed_token and resp.get("status_code") == 401:
+                retried_401 = True
+                logger.warning(
+                    "Received HTTP 401 on config execution; refreshing OAuth2 token and retrying."
+                )
+                token_manager.invalidate()
+                local_kwargs["token"] = await token_manager.get_access_token(force_refresh=True)
+                resp = await proxy.execute_from_config(
+                    config=effective_config,
+                    inputs=inputs,
+                    tool_name=tool_name,
+                    **local_kwargs,
+                )
+
+            return resp
+
+        final_resp = await mcp_gateway.execute(gw_request, _do_call_from_config)
+        gw_meta = final_resp.get("gateway") if isinstance(final_resp.get("gateway"), dict) else {}
+        status_code_val = int(final_resp.get("status_code", 200))
+        ok_flag = bool(final_resp.get("success", status_code_val < 400))
+        if not ok_flag and "error_description" not in final_resp:
+            err_info = resolve_tool_execution_error(
+                resolved_tool_def,
+                status_code=status_code_val,
+                response_data=final_resp.get("data"),
+                transport_error=final_resp.get("error"),
+                inputs=merged_inputs,
+            )
+            final_resp.setdefault("error_description", err_info["error_description"])
+            final_resp.setdefault("error_code", err_info["error_code"])
+            tool_errors_cfg = resolved_tool_def.get("errors") or data_block.get("errors") or {}
+            if not final_resp.get("error") or str(status_code_val) in normalize_tool_errors(tool_errors_cfg):
+                final_resp["error"] = err_info["error"]
+        if status_code_val == 429:
+            decision_label = (
+                "denied_throttling_429"
+                if gw_meta.get("policy") == "throttling"
+                else "denied_rate_limit_429"
+            )
+        elif gw_meta.get("idempotent_replayed") or gw_meta.get("idempotent_cached"):
+            decision_label = "replayed_idempotent_cache"
+        elif retried_401:
+            decision_label = "retried_after_401_token_refresh"
+        else:
+            decision_label = "executed_upstream"
+
+        obs_mgr.record_tool_call(
+            tool_name=resolved_tool_name or "call_from_config",
+            http_method=method,
+            http_url=gw_request.url or url_template,
+            http_headers=tool_headers,
+            ip=gw_request.ip,
+            agent_id=eff_agent_id,
+            organization_id=obs_org,
+            user_id=gw_request.user_id,
+            session_id=gw_request.session_id,
+            message_id=obs_msg_id,
+            unique_tool_call_id=obs_tc_id,
+            input_params=merged_inputs,
+            output_params=final_resp.get("data"),
+            status_code=status_code_val,
+            success=ok_flag,
+            lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+            error_code=(
+                f"gateway_{gw_meta.get('policy')}"
+                if status_code_val == 429 and gw_meta.get("policy")
+                else (final_resp.get("error_code") or ("upstream_error" if not ok_flag else None))
+            ),
+            error_message=final_resp.get("error"),
+            own_behaviour={
+                "decision": decision_label,
+                "retried_backend_401": retried_401,
+                "schema_validated": not sc_res.skipped,
+                "gateway": gw_meta,
+            },
+        )
+        return final_resp
+
+    @server.tool(
+        name="call_from_config",
+        description=(
+            "Scalable tool to execute an API endpoint described in a JSON config "
+            "(or by tool_name from the loaded ToolRegistry) with provided inputs."
+        ),
+    )
+    async def _mcp_call_from_config(
+        config: Optional[Union[Dict[str, Any], str, List[Any]]] = None,
+        inputs: Optional[Dict[str, Any]] = None,
+        tool_name: Optional[str] = None,
+        gateway_context: Optional[Dict[str, Any]] = None,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+        schema_control: Optional[Union[bool, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """MCP tool wrapper for call_from_config."""
+        return await call_from_config(
+            config=config,
+            inputs=inputs,
+            tool_name=tool_name,
+            gateway_context=gateway_context,
+            frontend_auth=frontend_auth,
+            agent_context=agent_context,
+            schema_control=schema_control,
+        )
+
+    # Aliases for flexibility
+    execute_from_config = call_from_config
+    call_api_from_config = call_from_config
+
+    def execute_from_config_sync(
+        config: Optional[Union[Dict[str, Any], str, List[Any]]] = None,
+        inputs: Optional[Dict[str, Any]] = None,
+        tool_name: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Synchronous helper for execute_from_config."""
+        return asyncio.run(execute_from_config(config=config, inputs=inputs, tool_name=tool_name, **kwargs))
+
+    call_from_config_sync = execute_from_config_sync
+    call_api_from_config_sync = execute_from_config_sync
+    server.call_api = call_api
+    server.execute = call_from_config
+    server.execute_sync = execute_from_config_sync
+    server.call_from_config = call_from_config
+    server.call_from_config_sync = call_from_config_sync
+    server.call_api_from_config = call_api_from_config
+    server.call_api_from_config_sync = call_api_from_config_sync
+
+    return server
+
+
+def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """
+    Parses CLI arguments with layered precedence:
+    1. Explicit CLI flags
+    2. JSON `server_config` file (`--server-config` / `-f` or `SERVER_CONFIG` env var)
+    3. Environment variables
+    4. Built-in defaults
+    """
+    parser = argparse.ArgumentParser(
+        description="MCP Server - FastMCP integration for any API."
+    )
+    parser.add_argument(
+        "--server-config",
+        "-f",
+        default=None,
+        help="Path to a JSON configuration file supplying server arguments (can also be set via SERVER_CONFIG env var).",
+    )
+    parser.add_argument(
+        "--client-id",
+        "-c",
+        default=None,
+        help="OAuth2 Client ID (can also be set via server_config or CLIENT_ID env var).",
+    )
+    parser.add_argument(
+        "--client-secret",
+        "-s",
+        default=None,
+        help="OAuth2 Client Secret (can also be set via server_config or CLIENT_SECRET env var).",
+    )
+    parser.add_argument(
+        "--secret-manager",
+        default=None,
+        help="Secret manager provider ('vault' or 'google_secret_manager' / 'gcp').",
+    )
+    parser.add_argument(
+        "--secret-manager-key",
+        default=None,
+        help=(
+            "Access key reference for the secret manager. For Vault, must be the name of an "
+            "environment variable holding the Vault token (e.g. 'VAULT_TOKEN')."
+        ),
+    )
+    parser.add_argument(
+        "--secret-project-id",
+        default=None,
+        help="GCP project ID for Google Secret Manager or optional secret path prefix for Vault.",
+    )
+    parser.add_argument(
+        "--client-id-secret",
+        default=None,
+        help="Secret name in the secret manager containing the OAuth2 client_id.",
+    )
+    parser.add_argument(
+        "--client-secret-secret",
+        default=None,
+        help="Secret name in the secret manager containing the OAuth2 client_secret.",
+    )
+    parser.add_argument(
+        "--vault-addr",
+        default=None,
+        help="HashiCorp Vault server URL (falls back to VAULT_ADDR).",
+    )
+    parser.add_argument(
+        "--vault-mount",
+        default=None,
+        help="HashiCorp Vault KV mount point (falls back to VAULT_MOUNT_POINT; default: 'secret').",
+    )
+    parser.add_argument(
+        "--vault-namespace",
+        default=None,
+        help="HashiCorp Vault namespace (falls back to VAULT_NAMESPACE).",
+    )
+    parser.add_argument(
+        "--token-url",
+        default=None,
+        help="OAuth2 token endpoint URL.",
+    )
+    parser.add_argument(
+        "--api-base-url",
+        default=None,
+        help="API base URL.",
+    )
+    parser.add_argument(
+        "--scope",
+        default=None,
+        help="OAuth2 scopes separated by spaces.",
+    )
+    parser.add_argument(
+        "--mock-mode",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable mock OAuth2 token generation for local testing.",
+    )
+    parser.add_argument(
+        "--registry-source",
+        choices=list(VALID_REGISTRY_SOURCES) + list(REGISTRY_SOURCE_ALIASES.keys()),
+        default=None,
+        help="Tool registry backend source (json, redis, mongodb, firestore, postgres, memory).",
+    )
+    parser.add_argument(
+        "--tools-path",
+        default=None,
+        help="Path to local JSON file or directory containing tool definitions (can also be set via TOOLS_PATH env var).",
+    )
+    parser.add_argument(
+        "--gateway-config",
+        default=None,
+        help=(
+            "Path to a separated JSON/YAML gateway configuration file defining "
+            "throttling, rate_limiting, and idempotency strategies (can also be set "
+            "via GATEWAY_CONFIG env var or 'gateway' section in server_config)."
+        ),
+    )
+    parser.add_argument(
+        "--frontend-auth-config",
+        default=None,
+        help=(
+            "Path to a JSON frontend authentication configuration file defining "
+            "third-party authentication methods, endpoints, workflows, validated ID types, "
+            "and password policies (can also be set via FRONTEND_AUTH_CONFIG env var or "
+            "'frontend_auth_config' in server_config)."
+        ),
+    )
+    parser.add_argument(
+        "--agent-onboarding-config",
+        default=None,
+        help=(
+            "Path to a JSON agent onboarding & permissioning policy file governing "
+            "allowed agent providers/organizations/IP ranges and permission enforcement "
+            "(can also be set via AGENT_ONBOARDING_CONFIG env var)."
+        ),
+    )
+    parser.add_argument(
+        "--schema-control",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Enable or disable input schema control on call_api and call_from_config "
+            "(default: enabled; can also be set via SCHEMA_CONTROL_ENABLED env var)."
+        ),
+    )
+    parser.add_argument(
+        "--observability",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Enable or disable MCP observability recording for tool calls and server health "
+            "(default: enabled; can also be set via OBSERVABILITY_ENABLED env var)."
+        ),
+    )
+    parser.add_argument(
+        "--observability-redis-url",
+        default=None,
+        help=(
+            "Dedicated Redis or Valkey connection URL for the separate observability database "
+            "(e.g. 'redis://host:6379/2'; falls back to OBSERVABILITY_REDIS_URL, or separate "
+            "in-memory store when unset)."
+        ),
+    )
+    parser.add_argument(
+        "--rate-limit-cache-url",
+        default=None,
+        help=(
+            "Redis or Valkey connection URL for distributed rate-limiting cache "
+            "(e.g. 'redis://host:6379/0' or 'valkey://host:6379/0'; falls back to "
+            "RATE_LIMIT_CACHE_URL / GATEWAY_CACHE_URL, or in-memory store when unset)."
+        ),
+    )
+    parser.add_argument(
+        "--transport",
+        choices=list(VALID_TRANSPORTS),
+        default=None,
+        help="MCP transport protocol (stdio, sse, or streamable-http; default: stdio).",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Host to bind for HTTP/SSE transport (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Port to bind for HTTP/SSE transport (default: 8000).",
+    )
+    parser.add_argument(
+        "--tls-certfile",
+        default=None,
+        help="Path to PEM server certificate file for HTTPS/TLS (can also be set via TLS_CERTFILE).",
+    )
+    parser.add_argument(
+        "--tls-keyfile",
+        default=None,
+        help="Path to PEM private key file for HTTPS/TLS (can also be set via TLS_KEYFILE).",
+    )
+    parser.add_argument(
+        "--tls-ca-certs",
+        default=None,
+        help="Path to PEM CA certificate bundle for TLS verification / mTLS (can also be set via TLS_CA_CERTS).",
+    )
+    parser.add_argument(
+        "--tls-client-auth",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Require mutual TLS (mTLS) client certificates when TLS is enabled (TLS_CLIENT_AUTH).",
+    )
+
+    args = parser.parse_args(argv)
+
+    server_config_path = args.server_config or os.getenv("SERVER_CONFIG")
+    cfg = load_server_config(server_config_path) if server_config_path else {}
+
+    def _resolve(cli_val: Any, key: str, env_var: Optional[str], default: Any) -> Any:
+        if cli_val is not None:
+            return cli_val
+        if key in cfg and cfg[key] is not None:
+            return cfg[key]
+        if env_var:
+            env_val = os.getenv(env_var)
+            if env_val is not None and env_val != "":
+                return env_val
+        return default
+
+    args.server_config = server_config_path
+    args.client_id = str(_resolve(args.client_id, "client_id", "CLIENT_ID", ""))
+    args.client_secret = str(_resolve(args.client_secret, "client_secret", "CLIENT_SECRET", ""))
+    args.secret_manager = _resolve(
+        args.secret_manager, "secret_manager_provider", "SECRET_MANAGER_PROVIDER", None
+    )
+    args.secret_manager_key = _resolve(
+        args.secret_manager_key, "secret_manager_key", "SECRET_MANAGER_KEY", None
+    )
+    args.secret_project_id = _resolve(
+        args.secret_project_id, "secret_project_id", "SECRET_PROJECT_ID", None
+    )
+    args.client_id_secret = _resolve(
+        args.client_id_secret, "client_id_secret", "CLIENT_ID_SECRET", None
+    )
+    args.client_secret_secret = _resolve(
+        args.client_secret_secret, "client_secret_secret", "CLIENT_SECRET_SECRET", None
+    )
+    args.vault_addr = _resolve(args.vault_addr, "vault_addr", "VAULT_ADDR", None)
+    args.vault_mount = _resolve(args.vault_mount, "vault_mount", "VAULT_MOUNT_POINT", None)
+    args.vault_namespace = _resolve(
+        args.vault_namespace, "vault_namespace", "VAULT_NAMESPACE", None
+    )
+    args.secret_manager_options = cfg.get("secret_manager_options")
+    args.token_url = str(_resolve(args.token_url, "token_url", "TOKEN_URL", "http://localhost"))
+    args.api_base_url = str(
+        _resolve(args.api_base_url, "api_base_url", "API_BASE_URL", "http://localhost")
+    )
+    args.scope = str(_resolve(args.scope, "scope", "SCOPE", "default"))
+    args.mock_mode = _parse_bool(_resolve(args.mock_mode, "mock_mode", "MOCK_MODE", False))
+    raw_reg_src = _resolve(args.registry_source, "registry_source", "REGISTRY_SOURCE", None)
+    args.registry_source = (
+        REGISTRY_SOURCE_ALIASES.get(str(raw_reg_src).strip().lower(), str(raw_reg_src).strip().lower())
+        if raw_reg_src is not None
+        else None
+    )
+    args.tools_path = _resolve(args.tools_path, "tools_path", "TOOLS_PATH", None)
+    args.registry_options = cfg.get("registry_options")
+    args.gateway_config = _resolve(
+        args.gateway_config, "gateway_config", "GATEWAY_CONFIG", None
+    )
+    args.frontend_auth_config = _resolve(
+        args.frontend_auth_config, "frontend_auth_config", "FRONTEND_AUTH_CONFIG", None
+    )
+    args.agent_onboarding_config = _resolve(
+        args.agent_onboarding_config,
+        "agent_onboarding_config",
+        "AGENT_ONBOARDING_CONFIG",
+        None,
+    )
+    args.schema_control = _parse_bool(
+        _resolve(args.schema_control, "schema_control_enabled", "SCHEMA_CONTROL_ENABLED", True)
+    )
+    args.observability = _parse_bool(
+        _resolve(args.observability, "observability_enabled", "OBSERVABILITY_ENABLED", True)
+    )
+    args.observability_redis_url = _resolve(
+        args.observability_redis_url,
+        "observability_redis_url",
+        "OBSERVABILITY_REDIS_URL",
+        None,
+    )
+    args.rate_limit_cache_url = _resolve(
+        args.rate_limit_cache_url,
+        "rate_limit_cache_url",
+        "RATE_LIMIT_CACHE_URL",
+        os.getenv("GATEWAY_CACHE_URL") or None,
+    )
+    args.transport = str(_resolve(args.transport, "transport", "MCP_TRANSPORT", "stdio"))
+    args.host = str(_resolve(args.host, "host", "HOST", "127.0.0.1"))
+    args.port = int(_resolve(args.port, "port", "PORT", 8000))
+    args.tls_certfile = _resolve(args.tls_certfile, "tls_certfile", "TLS_CERTFILE", None)
+    args.tls_keyfile = _resolve(args.tls_keyfile, "tls_keyfile", "TLS_KEYFILE", None)
+    args.tls_ca_certs = _resolve(args.tls_ca_certs, "tls_ca_certs", "TLS_CA_CERTS", None)
+    args.tls_client_auth = _parse_bool(
+        _resolve(args.tls_client_auth, "tls_client_auth", "TLS_CLIENT_AUTH", False)
+    )
+
+    return args
+
+
+def run_mcp_server(mcp_server: Any, *, transport: str, host: str, port: int) -> None:
+    """
+    Runs `mcp_server` over `stdio`, `sse`, or `streamable-http`, automatically serving
+    HTTPS (TLS 1.2+) via `uvicorn` when `tls_certfile` and `tls_keyfile` are configured.
+    """
+    tls_cfg = getattr(mcp_server, "tls_config", {}) or {}
+    if transport in ("streamable-http", "sse") and tls_cfg.get("enabled"):
+        import uvicorn
+
+        app = (
+            mcp_server.streamable_http_app()
+            if transport == "streamable-http"
+            else mcp_server.sse_app()
+        )
+        uv_kwargs: Dict[str, Any] = {
+            "host": host,
+            "port": port,
+            "ssl_certfile": tls_cfg["certfile"],
+            "ssl_keyfile": tls_cfg["keyfile"],
+            "ssl_version": ssl.PROTOCOL_TLS_SERVER,
+        }
+        if tls_cfg.get("ca_certs"):
+            uv_kwargs["ssl_ca_certs"] = tls_cfg["ca_certs"]
+        if tls_cfg.get("client_auth"):
+            uv_kwargs["ssl_cert_reqs"] = ssl.CERT_REQUIRED
+        uvicorn.run(app, **uv_kwargs)
+        return
+
+    mcp_server.run(transport=transport)
+
+
+def main() -> None:
+    """Entry point for running the Universal MCP Server."""
+    args = parse_arguments()
+    if args.tls_ca_certs and not os.getenv("TLS_CA_CERTS"):
+        os.environ["TLS_CA_CERTS"] = str(args.tls_ca_certs)
+    mcp_server = create_universal_mcp_server(
+        client_id=args.client_id,
+        client_secret=args.client_secret,
+        token_url=args.token_url,
+        api_base_url=args.api_base_url,
+        scope=args.scope,
+        mock_mode=args.mock_mode,
+        host=args.host,
+        port=args.port,
+        registry_source=args.registry_source,
+        tools_path=args.tools_path,
+        registry_options=args.registry_options,
+        secret_manager_provider=args.secret_manager,
+        secret_manager_key=args.secret_manager_key,
+        secret_project_id=args.secret_project_id,
+        client_id_secret=args.client_id_secret,
+        client_secret_secret=args.client_secret_secret,
+        vault_addr=args.vault_addr,
+        vault_mount=args.vault_mount,
+        vault_namespace=args.vault_namespace,
+        secret_manager_options=args.secret_manager_options,
+        gateway_config=args.gateway_config,
+        rate_limit_cache_url=args.rate_limit_cache_url,
+        frontend_auth_config=args.frontend_auth_config,
+        agent_onboarding_config=args.agent_onboarding_config,
+        schema_control_enabled=args.schema_control,
+        observability_enabled=args.observability,
+        observability_redis_url=args.observability_redis_url,
+        tls_certfile=args.tls_certfile,
+        tls_keyfile=args.tls_keyfile,
+        tls_ca_certs=args.tls_ca_certs,
+        tls_client_auth=args.tls_client_auth,
+    )
+    logger.info(
+        "Starting Universal MCP Server (transport=%s, host=%s, port=%d, tls=%s, loaded_tools=%d)",
+        args.transport,
+        args.host,
+        args.port,
+        bool(mcp_server.tls_config.get("enabled")),
+        len(mcp_server.registry.tools),
+    )
+    run_mcp_server(mcp_server, transport=args.transport, host=args.host, port=args.port)
+
+
+if __name__ == "__main__":
+    main()
