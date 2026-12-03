@@ -22,9 +22,11 @@ except ImportError:
 try:
     from tool_registry_client import (
         ToolRegistryClient,
+        cosine_similarity,
         normalize_tags,
         normalize_tool_errors,
         parse_tags,
+        resolve_default_embed_fn,
         resolve_tool_execution_error,
         upload_tools,
     )
@@ -32,15 +34,19 @@ except ImportError:
     try:
         from .tool_registry_client import (
             ToolRegistryClient,
+            cosine_similarity,
             normalize_tags,
             normalize_tool_errors,
             parse_tags,
+            resolve_default_embed_fn,
             resolve_tool_execution_error,
             upload_tools,
         )
     except ImportError:
         ToolRegistryClient = None  # type: ignore[assignment,misc]
         upload_tools = None  # type: ignore[assignment,misc]
+        cosine_similarity = None  # type: ignore[assignment,misc]
+        resolve_default_embed_fn = None  # type: ignore[assignment,misc]
 
         def parse_tags(raw_tags: Any) -> List[str]:
             """Parses comma-separated or iterable tags into a deduplicated list."""
@@ -418,30 +424,187 @@ class ToolRegistry:
         return {"tools": out[offset:end], "total": len(out), "offset": offset}
 
     # ----------------------------------------------------------------- search
-    def search(self, query: str, limit: int = 10) -> dict:
-        """Semantic search through a pgvector index (needs conn + embed_fn),
-        otherwise falls back to name/description/tags text matching."""
-        conn, embed = self.options.get("conn"), self.options.get("embed_fn")
-        if self.source == "postgres" and conn and embed:
+    def search(
+        self,
+        query: Optional[str] = None,
+        limit: int = 10,
+        offset: int = 0,
+        name: Optional[str] = None,
+        tags: Optional[Union[str, List[str]]] = None,
+        method: Optional[str] = None,
+        category: Optional[str] = None,
+        group: Optional[str] = None,
+        author: Optional[str] = None,
+        editor: Optional[str] = None,
+        version: Optional[str] = None,
+        block: Optional[str] = None,
+        blocks: Optional[List[str]] = None,
+        **keys: Any,
+    ) -> dict:
+        """Search tools matching a semantic query or key filters (name, tags, method, etc.).
+        Supports block projection (block='connection') to retrieve specific blocks."""
+        conn = self.options.get("conn")
+        if self.source == "postgres" and conn:
             table = self.options.get("table", "tools")
             col = self.options.get("vector_column", "embedding")
-            vec = "[" + ",".join(str(x) for x in embed(query)) + "]"
+            where_clauses: List[str] = []
+            params: List[Any] = []
+
+            if name:
+                where_clauses.append("name ILIKE %s")
+                params.append(f"%{name}%")
+            if tags:
+                tag_list = parse_tags(tags)
+                for t in tag_list:
+                    where_clauses.append("tags ILIKE %s")
+                    params.append(f"%{t}%")
+            if method:
+                where_clauses.append("method = %s")
+                params.append(method.strip().upper())
+            if category:
+                where_clauses.append("category ILIKE %s")
+                params.append(f"%{category}%")
+            if group:
+                where_clauses.append('"group" ILIKE %s')
+                params.append(f"%{group}%")
+            if author:
+                where_clauses.append("author ILIKE %s")
+                params.append(f"%{author}%")
+            if editor:
+                where_clauses.append("editor ILIKE %s")
+                params.append(f"%{editor}%")
+            if version:
+                where_clauses.append("version ILIKE %s")
+                params.append(f"%{version}%")
+
+            target_blocks: List[str] = [block] if block else (list(blocks) if blocks else [])
+            if ToolRegistryClient is not None:
+                for b in target_blocks:
+                    ToolRegistryClient._validate_column_or_block(b)
+
+            if target_blocks:
+                quoted_cols = [
+                    ToolRegistryClient._quote_ident(b) if ToolRegistryClient is not None else f'"{b}"'
+                    for b in target_blocks
+                ]
+                select_clause = f"name, {', '.join(quoted_cols)}"
+            else:
+                select_clause = "definition"
+
+            order_by = "name ASC"
+            if query:
+                embed = self.options.get("embed_fn")
+                if embed is not None:
+                    vec = embed(query)
+                    vec_str = "[" + ",".join(str(float(x)) for x in vec) + "]"
+                    order_by = f"{col} <=> %s::vector"
+                    params.append(vec_str)
+                else:
+                    where_clauses.append("(name ILIKE %s OR description ILIKE %s OR tags ILIKE %s)")
+                    params.extend([f"%{query}%", f"%{query}%", f"%{query}%"])
+
+            where_str = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+            sql = f"SELECT {select_clause} FROM {table} {where_str} ORDER BY {order_by} LIMIT %s OFFSET %s"
+            params.extend([limit, offset])
+
             with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT definition FROM {table} ORDER BY {col} <=> %s::vector LIMIT %s",
-                    (vec, limit),
-                )
-                rows = [r[0] if isinstance(r[0], dict) else json.loads(r[0]) for r in cur.fetchall()]
-            return {"tools": [self._normalize(dict(r)) for r in rows]}
-        q = query.lower()
-        hits = [
-            t
-            for t in self.tools
-            if q in t["identity"]["name"].lower()
-            or q in t["identity"].get("description", "").lower()
-            or q in t["identity"].get("tags", "").lower()
-        ]
-        return {"tools": hits[:limit]}
+                cur.execute(sql, tuple(params))
+                rows = cur.fetchall()
+
+            if target_blocks:
+                results: List[Dict[str, Any]] = []
+                for row in rows:
+                    item: Dict[str, Any] = {"name": row[0]}
+                    for idx, b in enumerate(target_blocks, start=1):
+                        raw_val = row[idx]
+                        if isinstance(raw_val, str) and (raw_val.startswith("{") or raw_val.startswith("[")):
+                            try:
+                                item[b] = json.loads(raw_val)
+                            except Exception:
+                                item[b] = raw_val
+                        else:
+                            item[b] = raw_val
+                    results.append(item)
+                return {"tools": results, "total": len(results), "offset": offset, "limit": limit}
+            else:
+                loaded_tools: List[Dict[str, Any]] = []
+                for r in rows:
+                    defn = r[0] if isinstance(r[0], dict) else json.loads(r[0])
+                    loaded_tools.append(self._normalize(dict(defn)))
+                return {"tools": loaded_tools, "total": len(loaded_tools), "offset": offset, "limit": limit}
+
+        # In-memory search fallback
+        matching: List[Dict[str, Any]] = []
+        req_tags = {tok.lower() for tok in parse_tags(tags)} if tags else set()
+        for t in self.tools:
+            ident = t.get("identity") or {}
+            conn_block = t.get("connection") or {}
+            if name and name.lower() not in ident.get("name", "").lower():
+                continue
+            if req_tags:
+                tool_tags = {tok.lower() for tok in parse_tags(ident.get("tags", ""))}
+                if not req_tags <= tool_tags:
+                    continue
+            if method and conn_block.get("method", "GET").upper() != method.strip().upper():
+                continue
+            if category and category.lower() not in ident.get("category", "").lower():
+                continue
+            if group and group.lower() not in ident.get("group", "").lower():
+                continue
+            if author and author.lower() not in ident.get("author", "").lower():
+                continue
+            if editor and editor.lower() not in ident.get("editor", "").lower():
+                continue
+            if version and version.lower() not in ident.get("version", "").lower():
+                continue
+            if keys:
+                matched_all = True
+                for k, v in keys.items():
+                    if t.get(k) != v and ident.get(k) != v:
+                        matched_all = False
+                        break
+                if not matched_all:
+                    continue
+            matching.append(t)
+
+        total = len(matching)
+        if query:
+            embed = self.options.get("embed_fn")
+            if embed is not None and cosine_similarity is not None:
+                qvec = embed(query)
+                scored = []
+                for t in matching:
+                    tvec = t.get("embedding")
+                    sim = cosine_similarity(qvec, tvec) if isinstance(tvec, list) else 0.0
+                    scored.append((sim, t))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                matching = [t for _, t in scored]
+            else:
+                q = query.lower()
+                matching = [
+                    t for t in matching
+                    if q in (t.get("identity") or {}).get("name", "").lower()
+                    or q in (t.get("identity") or {}).get("description", "").lower()
+                    or q in (t.get("identity") or {}).get("tags", "").lower()
+                ]
+        else:
+            matching.sort(key=lambda t: (t.get("identity") or {}).get("name", ""))
+
+        end = None if limit is None else offset + limit
+        sliced = matching[offset:end]
+        if block or blocks:
+            if ToolRegistryClient is not None:
+                projected = ToolRegistryClient._project_blocks(sliced, block=block, blocks=blocks)
+            else:
+                req_b = [block] if block else list(blocks or [])
+                projected = []
+                for t in sliced:
+                    item = {"name": (t.get("identity") or {}).get("name", "")}
+                    for b in req_b:
+                        item[b] = t.get(b)
+                    projected.append(item)
+            return {"tools": projected, "total": total, "offset": offset, "limit": limit}
+        return {"tools": sliced, "total": total, "offset": offset, "limit": limit}
 
 
 __all__ = [
@@ -450,6 +613,7 @@ __all__ = [
     "normalize_tags",
     "normalize_tool_errors",
     "parse_tags",
+    "resolve_default_embed_fn",
     "resolve_tool_execution_error",
     "upload_tools",
 ]

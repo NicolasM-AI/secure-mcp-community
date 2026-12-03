@@ -18,10 +18,15 @@ import unittest
 from urllib.parse import urlparse
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = PROJECT_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 MCP_CLIENT_DIR = PROJECT_ROOT.parent / "secure-mcp-client"
-if MCP_CLIENT_DIR.is_dir() and str(MCP_CLIENT_DIR) not in sys.path:
+if (MCP_CLIENT_DIR / "src").is_dir() and str(MCP_CLIENT_DIR / "src") not in sys.path:
+    sys.path.insert(0, str(MCP_CLIENT_DIR / "src"))
+elif MCP_CLIENT_DIR.is_dir() and str(MCP_CLIENT_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_CLIENT_DIR))
 
 from generic_proxy import ProxyService, execute
@@ -192,9 +197,15 @@ class _FakeMongoCollection:
     def _matches(self, doc: Dict[str, Any], flt: Dict[str, Any]) -> bool:
         for k, cond in flt.items():
             val = self._get_nested(doc, k)
-            if isinstance(cond, dict) and "$nin" in cond:
-                if val in cond["$nin"]:
-                    return False
+            if isinstance(cond, dict):
+                if "$nin" in cond:
+                    if val in cond["$nin"]:
+                        return False
+                if "$regex" in cond:
+                    pattern = cond["$regex"]
+                    flags = re.IGNORECASE if cond.get("$options") == "i" else 0
+                    if not re.search(pattern, str(val or ""), flags):
+                        return False
             elif val != cond:
                 return False
         return True
@@ -211,8 +222,9 @@ class _FakeMongoCollection:
             doc_copy["_id"] = f"oid_{len(self._docs)}"
             self._docs.append(doc_copy)
 
-    def find(self) -> List[Dict[str, Any]]:
-        return [json.loads(json.dumps(d)) for d in self._docs]
+    def find(self, flt: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+        flt = flt or {}
+        return [json.loads(json.dumps(d)) for d in self._docs if self._matches(d, flt)]
 
     def find_one(self, flt: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         for d in self._docs:
@@ -253,9 +265,16 @@ class _FakePostgresCursor:
     def execute(self, sql: str, params: Optional[Tuple[Any, ...]] = None) -> None:
         norm = " ".join(sql.strip().split())
         self._conn.executed_sql.append(norm)
-        p = params or ()
+        p = list(params or ())
 
-        if norm.upper().startswith("CREATE EXTENSION") or norm.upper().startswith("CREATE TABLE"):
+        if (
+            norm.upper().startswith("CREATE EXTENSION")
+            or norm.upper().startswith("ALTER TABLE")
+            or norm.upper().startswith("CREATE INDEX")
+        ):
+            return
+
+        if norm.upper().startswith("CREATE TABLE"):
             m = re.search(r"CREATE TABLE IF NOT EXISTS\s+([A-Za-z_][A-Za-z0-9_]*)", norm, re.I)
             if m:
                 self._conn.tables.setdefault(m.group(1), {})
@@ -266,7 +285,7 @@ class _FakePostgresCursor:
             assert m is not None
             tbl = self._conn.tables.setdefault(m.group(1), {})
             defn = json.loads(p[0]) if isinstance(p[0], str) else p[0]
-            vec = json.loads(p[1]) if len(p) > 1 and isinstance(p[1], str) else None
+            vec = json.loads(p[1]) if len(p) > 1 and isinstance(p[1], str) else (defn.get("embedding") if isinstance(defn, dict) else None)
             name = defn["identity"]["name"]
             tbl[name] = {"definition": defn, "embedding": vec}
             self.rowcount = 1
@@ -291,27 +310,132 @@ class _FakePostgresCursor:
                 tbl.clear()
             return
 
-        if norm.upper().startswith("SELECT DEFINITION FROM"):
-            m = re.match(r"SELECT definition FROM\s+([A-Za-z_][A-Za-z0-9_]*)", norm, re.I)
-            assert m is not None
+        if norm.upper().startswith("UPDATE"):
+            self.rowcount = 1
+            return
+
+        if norm.upper().startswith("SELECT"):
+            # Table name extraction
+            m = re.search(r"FROM\s+([A-Za-z_][A-Za-z0-9_]*)", norm, re.I)
+            assert m is not None, f"Could not find table in SELECT: {norm}"
             tbl = self._conn.tables.get(m.group(1), {})
-            if "WHERE definition->'identity'->>'name' = %s" in norm:
-                rec = tbl.get(p[0])
-                self._rows = [(rec["definition"],)] if rec else []
-            elif "<=>" in norm:
-                qvec = json.loads(p[0])
-                lim = int(p[1])
-                # Cosine-like dot distance ordering
+
+            # Filter candidates
+            records = list(tbl.values())
+
+            # Evaluate WHERE clauses if present
+            param_cursor = 0
+            if "WHERE" in norm.upper():
+                where_part = norm.split("WHERE", 1)[1]
+                if "ORDER BY" in where_part:
+                    where_part = where_part.split("ORDER BY", 1)[0]
+                elif "LIMIT" in where_part:
+                    where_part = where_part.split("LIMIT", 1)[0]
+
+                clauses = [c.strip() for c in where_part.split(" AND ") if c.strip()]
+                filtered = []
+                for rec in records:
+                    d = rec["definition"]
+                    ident = d.get("identity") or {}
+                    conn_block = d.get("connection") or {}
+                    matched = True
+
+                    curr_idx = 0
+                    for clause in clauses:
+                        val = p[curr_idx]
+                        curr_idx += 1
+                        needle = str(val).strip("%").lower()
+                        if "name = %s" in clause or "name ILIKE %s" in clause or "definition->'identity'->>'name' = %s" in clause:
+                            t_name = ident.get("name", "").lower()
+                            if needle != t_name and needle not in t_name:
+                                matched = False
+                                break
+                        elif "tags ILIKE %s" in clause:
+                            t_tags = ident.get("tags", "").lower()
+                            if needle not in t_tags:
+                                matched = False
+                                break
+                        elif "method" in clause:
+                            t_method = conn_block.get("method", "GET").upper()
+                            if str(val).upper() != t_method:
+                                matched = False
+                                break
+                        elif "category" in clause:
+                            t_cat = ident.get("category", "").lower()
+                            if needle not in t_cat:
+                                matched = False
+                                break
+                        elif "group" in clause:
+                            t_grp = ident.get("group", "").lower()
+                            if needle not in t_grp:
+                                matched = False
+                                break
+                    if matched:
+                        filtered.append(rec)
+                records = filtered
+                param_cursor += len(clauses)
+
+            if "<=>" in norm:
+                # Semantic vector search
+                qvec_raw = p[param_cursor]
+                param_cursor += 1
+                qvec = json.loads(qvec_raw) if isinstance(qvec_raw, str) else qvec_raw
                 scored = []
-                for rec in tbl.values():
+                for rec in records:
                     rvec = rec["embedding"] or [0.0] * len(qvec)
                     dot = sum(float(a) * float(b) for a, b in zip(qvec, rvec))
-                    scored.append((-dot, rec["definition"]))
+                    scored.append((-dot, rec))
                 scored.sort(key=lambda x: x[0])
-                self._rows = [(d,) for _, d in scored[:lim]]
+                records = [rec for _, rec in scored]
             else:
-                ordered = sorted(tbl.values(), key=lambda r: r["definition"]["identity"]["name"])
-                self._rows = [(r["definition"],) for r in ordered]
+                records.sort(key=lambda r: (r["definition"].get("identity") or {}).get("name", ""))
+
+            # Handle COUNT(*)
+            if norm.upper().startswith("SELECT COUNT(*)"):
+                self._rows = [(len(records),)]
+                return
+
+            # Handle LIMIT and OFFSET
+            limit = None
+            offset = 0
+            if "LIMIT %s OFFSET %s" in norm:
+                limit = int(p[-2])
+                offset = int(p[-1])
+            elif "LIMIT %s" in norm:
+                limit = int(p[-1])
+
+            end = None if limit is None else offset + limit
+            sliced = records[offset:end]
+
+            # Determine selected columns
+            select_cols_part = norm.split("FROM", 1)[0].replace("SELECT", "", 1).strip()
+            col_names = [c.strip().strip('"') for c in select_cols_part.split(",")]
+
+            rows = []
+            for rec in sliced:
+                d = rec["definition"]
+                row_vals = []
+                for col in col_names:
+                    col_lower = col.lower()
+                    if col_lower == "definition":
+                        row_vals.append(d)
+                    elif col_lower == "name":
+                        row_vals.append((d.get("identity") or {}).get("name", ""))
+                    elif col_lower in (
+                        "identity", "connection", "data", "schema_control",
+                        "errors", "throttling", "rate_limiting", "annotations", "idempotency",
+                    ):
+                        row_vals.append(d.get(col_lower))
+                    elif col_lower == "method":
+                        row_vals.append((d.get("connection") or {}).get("method", "GET").upper())
+                    elif col_lower in ("description", "version", "tags", "group", "category", "author", "editor"):
+                        row_vals.append((d.get("identity") or {}).get(col_lower, ""))
+                    elif col_lower in ("embedding", "vector"):
+                        row_vals.append(rec.get("embedding"))
+                    else:
+                        row_vals.append(d.get(col_lower))
+                rows.append(tuple(row_vals))
+            self._rows = rows
             return
 
         raise AssertionError(f"Unhandled SQL in _FakePostgresCursor: {norm}")
@@ -558,6 +682,130 @@ class TestTagsAndToolRegistryClientUploads(unittest.TestCase):
         with self.assertRaises(ValueError):
             ToolRegistryClient("postgre", postgres_conn=pg_conn, table="tools; DROP TABLE users;--")
 
+    def test_postgres_schema_creation_and_identity_and_block_columns(self) -> None:
+        pg_conn = _FakePostgresConn()
+        client = ToolRegistryClient(
+            "postgre",
+            postgres_conn=pg_conn,
+            table="custom_tools",
+        )
+        client.upload(_sample_tools())
+
+        # Validate that table creation and migrations define identity columns, method column, and block columns
+        sql_joined = " \n ".join(pg_conn.executed_sql)
+        self.assertIn("name TEXT GENERATED ALWAYS AS (definition->'identity'->>'name') STORED", sql_joined)
+        self.assertIn("description TEXT GENERATED ALWAYS AS (definition->'identity'->>'description') STORED", sql_joined)
+        self.assertIn("version TEXT GENERATED ALWAYS AS (definition->'identity'->>'version') STORED", sql_joined)
+        self.assertIn("tags TEXT GENERATED ALWAYS AS (definition->'identity'->>'tags') STORED", sql_joined)
+        self.assertIn('"group" TEXT GENERATED ALWAYS AS (definition->\'identity\'->>\'group\') STORED', sql_joined)
+        self.assertIn("category TEXT GENERATED ALWAYS AS (definition->'identity'->>'category') STORED", sql_joined)
+        self.assertIn("author TEXT GENERATED ALWAYS AS (definition->'identity'->>'author') STORED", sql_joined)
+        self.assertIn("editor TEXT GENERATED ALWAYS AS (definition->'identity'->>'editor') STORED", sql_joined)
+        self.assertIn("method TEXT GENERATED ALWAYS AS (UPPER(COALESCE(definition->'connection'->>'method', 'GET'))) STORED", sql_joined)
+        self.assertIn("identity JSONB GENERATED ALWAYS AS (definition->'identity') STORED", sql_joined)
+        self.assertIn("connection JSONB GENERATED ALWAYS AS (definition->'connection') STORED", sql_joined)
+        self.assertIn("data JSONB GENERATED ALWAYS AS (definition->'data') STORED", sql_joined)
+        self.assertIn("errors JSONB GENERATED ALWAYS AS (definition->'errors') STORED", sql_joined)
+        self.assertIn("annotations JSONB GENERATED ALWAYS AS (definition->'annotations') STORED", sql_joined)
+        self.assertIn("idx_custom_tools_method", sql_joined)
+
+    def test_embeddings_computed_and_non_empty_across_backends(self) -> None:
+        # 1. Postgres
+        pg_conn = _FakePostgresConn()
+        pg_client = ToolRegistryClient("postgre", postgres_conn=pg_conn)
+        pg_client.upload(_sample_tools())
+        pg_tools = pg_client.list_tools()
+        self.assertEqual(len(pg_tools), 2)
+        for t in pg_tools:
+            emb = t.get("embedding")
+            self.assertIsInstance(emb, list)
+            self.assertEqual(len(emb), 1536)
+            self.assertTrue(any(v != 0.0 for v in emb))
+
+        # 2. Redis
+        redis_cli = _FakeRedis()
+        redis_client = ToolRegistryClient("redis", redis_client=redis_cli)
+        redis_client.upload(_sample_tools())
+        redis_tools = redis_client.list_tools()
+        self.assertEqual(len(redis_tools), 2)
+        for t in redis_tools:
+            emb = t.get("embedding")
+            self.assertIsInstance(emb, list)
+            self.assertEqual(len(emb), 1536)
+            self.assertTrue(any(v != 0.0 for v in emb))
+
+        # 3. MongoDB
+        mongo_col = _FakeMongoCollection()
+        mongo_client = ToolRegistryClient("mongo", mongo_collection=mongo_col)
+        mongo_client.upload(_sample_tools())
+        mongo_tools = mongo_client.list_tools()
+        self.assertEqual(len(mongo_tools), 2)
+        for t in mongo_tools:
+            emb = t.get("embedding")
+            self.assertIsInstance(emb, list)
+            self.assertEqual(len(emb), 1536)
+            self.assertTrue(any(v != 0.0 for v in emb))
+
+    def test_client_search_semantic_and_key_filtering_and_block_projection(self) -> None:
+        # Test across Postgres, Redis, and Mongo backends
+        backends = [
+            ("postgre", {"postgres_conn": _FakePostgresConn()}),
+            ("redis", {"redis_client": _FakeRedis()}),
+            ("mongo", {"mongo_collection": _FakeMongoCollection()}),
+        ]
+
+        for backend_name, opts in backends:
+            client = ToolRegistryClient(backend_name, **opts)
+            client.upload(_sample_tools())
+
+            # 1. Key search by name
+            res_name = client.search(name="get_account_balance")
+            self.assertEqual(len(res_name["tools"]), 1)
+            self.assertEqual(res_name["tools"][0]["identity"]["name"], "get_account_balance")
+
+            # 2. Key search by tags
+            res_tags = client.search(tags="sepa,payments")
+            self.assertEqual(len(res_tags["tools"]), 1)
+            self.assertEqual(res_tags["tools"][0]["identity"]["name"], "create_sepa_transfer")
+
+            # 3. Key search by method
+            res_method_post = client.search(method="POST")
+            self.assertEqual(len(res_method_post["tools"]), 1)
+            self.assertEqual(res_method_post["tools"][0]["identity"]["name"], "create_sepa_transfer")
+
+            res_method_get = client.search(method="GET")
+            self.assertEqual(len(res_method_get["tools"]), 1)
+            self.assertEqual(res_method_get["tools"][0]["identity"]["name"], "get_account_balance")
+
+            # 4. Semantic search by query
+            res_query = client.search(query="account balance and ledger amount")
+            self.assertGreaterEqual(len(res_query["tools"]), 1)
+            self.assertEqual(res_query["tools"][0]["identity"]["name"], "get_account_balance")
+
+            # 5. Block projection: single block 'connection'
+            res_proj_conn = client.search(name="get_account_balance", block="connection")
+            self.assertEqual(len(res_proj_conn["tools"]), 1)
+            tool_item = res_proj_conn["tools"][0]
+            self.assertEqual(tool_item["name"], "get_account_balance")
+            self.assertIn("connection", tool_item)
+            self.assertNotIn("data", tool_item)
+            self.assertNotIn("identity", tool_item)
+
+            # 6. Block projection: multiple blocks ['identity', 'connection']
+            res_proj_multi = client.search(name="create_sepa_transfer", blocks=["identity", "connection"])
+            self.assertEqual(len(res_proj_multi["tools"]), 1)
+            multi_item = res_proj_multi["tools"][0]
+            self.assertEqual(multi_item["name"], "create_sepa_transfer")
+            self.assertIn("identity", multi_item)
+            self.assertIn("connection", multi_item)
+            self.assertNotIn("data", multi_item)
+
+            # 7. client.get_tool with block projection
+            conn_block = client.get_tool("get_account_balance", block="connection")
+            self.assertIsInstance(conn_block, dict)
+            self.assertEqual(conn_block.get("method"), "GET")
+            self.assertNotIn("identity", conn_block)
+
 
 # ---------------------------------------------------------------------------
 # Live End-to-End Execution Error Return Tests
@@ -725,7 +973,22 @@ class TestExecuteReturnsToolErrorDescriptionsEndToEnd(unittest.IsolatedAsyncioTe
             self.assertEqual(err_default["status_code"], 418)
             self.assertEqual(err_default["error"], "SEPA transfer failed with HTTP 418.")
 
-            # 7. Observability recorded the resolved tool error_code & error_message
+            # 7. MCP search_tools with query, keys (tags, method), and block projection
+            mcp_search_tags = await mcp_cli.call_tool("search_tools", {"tags": "payments,sepa"})
+            tags_res = json.loads(mcp_search_tags.content[0].text)
+            self.assertEqual([t["name"] for t in tags_res["tools"]], ["create_sepa_transfer"])
+
+            mcp_search_method = await mcp_cli.call_tool("search_tools", {"method": "GET"})
+            method_res = json.loads(mcp_search_method.content[0].text)
+            self.assertEqual([t["name"] for t in method_res["tools"]], ["get_account_balance"])
+
+            mcp_search_block = await mcp_cli.call_tool("search_tools", {"name": "get_account_balance", "block": "connection"})
+            block_res = json.loads(mcp_search_block.content[0].text)
+            self.assertEqual(len(block_res["tools"]), 1)
+            self.assertEqual(block_res["tools"][0]["name"], "get_account_balance")
+            self.assertIn("connection", block_res["tools"][0])
+
+            # 8. Observability recorded the resolved tool error_code & error_message
             calls = self.mcp_server.observability_db.query_tool_calls()
             by_status = {c["status_code"]: c for c in calls if c.get("tool_name") != "list_tools"}
             self.assertEqual(by_status[404]["error_code"], "ACCOUNT_NOT_FOUND")

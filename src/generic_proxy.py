@@ -333,11 +333,17 @@ class ProxyService:
             except ImportError:
                 from .tls_utils import resolve_httpx_verify
 
+            try:
+                import h2  # noqa: F401
+                enable_http2 = True
+            except ImportError:
+                enable_http2 = False
+
             self._client = httpx.AsyncClient(
                 timeout=TIMEOUT,
                 limits=LIMITS,
                 follow_redirects=True,
-                http2=True,  # Enable HTTP/2 for better performance where supported
+                http2=enable_http2,  # Enable HTTP/2 for better performance where supported
                 verify=resolve_httpx_verify(self._verify),
             )
             self._client_loop = current_loop

@@ -50,8 +50,13 @@ from fastmcp import Client
 from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 
 CURRENT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = CURRENT_DIR if (CURRENT_DIR / "server.py").exists() else CURRENT_DIR.parent
-for _extra_p in (PROJECT_ROOT, PROJECT_ROOT.parent / "secure-mcp-client"):
+PROJECT_ROOT = CURRENT_DIR if (CURRENT_DIR / "server.py").exists() or (CURRENT_DIR / "src" / "server.py").exists() else CURRENT_DIR.parent
+for _extra_p in (
+    PROJECT_ROOT / "src",
+    PROJECT_ROOT,
+    PROJECT_ROOT.parent / "secure-mcp-client" / "src",
+    PROJECT_ROOT.parent / "secure-mcp-client",
+):
     if _extra_p.exists() and str(_extra_p) not in sys.path:
         sys.path.insert(0, str(_extra_p))
 
@@ -61,11 +66,17 @@ from gateway_config_manager import (
     GatewayConfigManager,
     StrategyScope,
 )
-from mcp_client import SecureMCPClient
+try:
+    from mcp_client import SecureMCPClient
+    HAVE_MCP_CLIENT = True
+except ImportError:
+    SecureMCPClient = None
+    HAVE_MCP_CLIENT = False
+
 from server import create_universal_mcp_server, parse_arguments
 from tool_registry import ToolRegistry
 
-SERVER_SCRIPT = PROJECT_ROOT / "server.py"
+SERVER_SCRIPT = (PROJECT_ROOT / "src" / "server.py") if (PROJECT_ROOT / "src" / "server.py").exists() else (PROJECT_ROOT / "server.py")
 CURRENCY_TOOL_JSON = PROJECT_ROOT.parent / "currency_test_library" / "currency_convertor.json"
 FALLBACK_CURRENCY_JSON = PROJECT_ROOT.parent / "test_tool_library" / "currency_convertor.json"
 

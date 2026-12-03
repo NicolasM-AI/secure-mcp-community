@@ -35,11 +35,15 @@ from urllib.parse import parse_qs, urlparse
 import uvicorn
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if PROJECT_ROOT not in sys.path:
-    sys.path.insert(0, PROJECT_ROOT)
+for _extra_p in (
+    os.path.join(PROJECT_ROOT, "src"),
+    PROJECT_ROOT,
+    os.path.join(os.path.dirname(PROJECT_ROOT), "secure-mcp-client", "src"),
+    os.path.join(os.path.dirname(PROJECT_ROOT), "secure-mcp-client"),
+):
+    if os.path.isdir(_extra_p) and _extra_p not in sys.path:
+        sys.path.insert(0, _extra_p)
 MCP_CLIENT_DIR = os.path.join(os.path.dirname(PROJECT_ROOT), "secure-mcp-client")
-if os.path.isdir(MCP_CLIENT_DIR) and MCP_CLIENT_DIR not in sys.path:
-    sys.path.insert(0, MCP_CLIENT_DIR)
 
 from agent_onboarding import AgentOnboarding
 from gateway import GatewayConfigManager, MCPGateway

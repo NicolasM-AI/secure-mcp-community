@@ -204,7 +204,25 @@ def enrich_postgres_tls_dsn(
         extra_qp["sslcert"] = cert_pair[0]
         extra_qp["sslkey"] = cert_pair[1]
 
-    return _merge_url_query_params(trimmed, extra_qp)
+    if not extra_qp:
+        return trimmed
+
+    if "?" in trimmed:
+        base, qstr = trimmed.split("?", 1)
+        existing = dict(parse_qsl(qstr, keep_blank_values=True))
+    else:
+        base, qstr = trimmed, ""
+        existing = {}
+
+    changed = False
+    for k, v in extra_qp.items():
+        if v and k not in existing:
+            existing[k] = v
+            changed = True
+
+    if not changed:
+        return trimmed
+    return base + "?" + urlencode(existing)
 
 
 def enrich_mongo_tls_uri(

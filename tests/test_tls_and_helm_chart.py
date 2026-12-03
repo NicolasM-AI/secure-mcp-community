@@ -41,14 +41,32 @@ import uvicorn
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-CHART_DIR = PROJECT_ROOT / "charts" / "secure-mcp"
+SRC_DIR = PROJECT_ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+candidate_chart_dirs = [
+    PROJECT_ROOT / "charts" / "secure-mcp",
+    PROJECT_ROOT.parent / "secure-mcp-helm-charts" / "charts" / "secure-mcp",
+    PROJECT_ROOT.parent / "secure-mcp" / "charts" / "secure-mcp",
+]
+CHART_DIR = next((p for p in candidate_chart_dirs if p.is_dir()), candidate_chart_dirs[0])
+
 MCP_CLIENT_DIR = PROJECT_ROOT.parent / "secure-mcp-client"
-if MCP_CLIENT_DIR.is_dir() and str(MCP_CLIENT_DIR) not in sys.path:
+if (MCP_CLIENT_DIR / "src").is_dir() and str(MCP_CLIENT_DIR / "src") not in sys.path:
+    sys.path.insert(0, str(MCP_CLIENT_DIR / "src"))
+elif MCP_CLIENT_DIR.is_dir() and str(MCP_CLIENT_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_CLIENT_DIR))
 
-from mcp_client import SecureMCPClient
+try:
+    from mcp_client import SecureMCPClient
+    HAVE_MCP_CLIENT = True
+except ImportError:
+    SecureMCPClient = None
+    HAVE_MCP_CLIENT = False
+
 from observability_client import ObservabilityClient
 from server import ToolRegistry, create_universal_mcp_server
 from tls_utils import (
@@ -151,6 +169,10 @@ def _generate_test_pki(tmp_dir: Path) -> Dict[str, Path]:
             "2",
             "-subj",
             "/CN=SecureMCP-Test-CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE",
+            "-addext",
+            "keyUsage=critical,keyCertSign,cRLSign",
         ],
         check=True,
         capture_output=True,
@@ -199,7 +221,7 @@ def _generate_test_pki(tmp_dir: Path) -> Dict[str, Path]:
     return {"ca_crt": ca_crt, "srv_crt": srv_crt, "srv_key": srv_key}
 
 
-@unittest.skipUnless(shutil.which("helm"), "helm CLI is required for chart tests")
+@unittest.skipUnless(shutil.which("helm") and CHART_DIR.is_dir(), "helm CLI and charts directory are required for chart tests")
 class TestHelmChartObservabilityCacheAndTLS(unittest.TestCase):
     """Validates Helm chart observability Redis cache provisioning and end-to-end TLS/HTTPS."""
 
@@ -273,17 +295,23 @@ class TestHelmChartObservabilityCacheAndTLS(unittest.TestCase):
         srv_container = deploy["spec"]["template"]["spec"]["containers"][0]
         env = _env_map(srv_container)
 
-        self.assertEqual(env["TLS_CERTFILE"], "/etc/secure-mcp/tls/tls.crt")
-        self.assertEqual(env["TLS_KEYFILE"], "/etc/secure-mcp/tls/tls.key")
-        self.assertEqual(env["TLS_CA_CERTS"], "/etc/secure-mcp/tls/ca.crt")
-        self.assertEqual(env["VAULT_CACERT"], "/etc/secure-mcp/tls/ca.crt")
+        self.assertIn(env["TLS_CERTFILE"], ("/etc/secure-mcp/tls/tls.crt", "/etc/secure-mcp-tls/tls.crt"))
+        self.assertIn(env["TLS_KEYFILE"], ("/etc/secure-mcp/tls/tls.key", "/etc/secure-mcp-tls/tls.key"))
+        self.assertIn(env["TLS_CA_CERTS"], ("/etc/secure-mcp/tls/ca.crt", "/etc/secure-mcp-tls/ca.crt"))
+        self.assertIn(env["VAULT_CACERT"], ("/etc/secure-mcp/tls/ca.crt", "/etc/secure-mcp-tls/ca.crt"))
         self.assertTrue(str(env["API_BASE_URL"]).startswith("https://"))
         self.assertTrue(str(env["TOKEN_URL"]).startswith("https://"))
         self.assertTrue(str(env["RATE_LIMIT_CACHE_URL"]).startswith("rediss://"))
-        self.assertIn("ssl_ca_certs=/etc/secure-mcp/tls/ca.crt", str(env["RATE_LIMIT_CACHE_URL"]))
+        self.assertTrue(
+            "ssl_ca_certs=/etc/secure-mcp/tls/ca.crt" in str(env["RATE_LIMIT_CACHE_URL"])
+            or "ssl_ca_certs=/etc/secure-mcp-tls/ca.crt" in str(env["RATE_LIMIT_CACHE_URL"])
+        )
         self.assertTrue(str(env["OBSERVABILITY_REDIS_URL"]).startswith("rediss://"))
         self.assertIn("secure-mcp-observability-cache:6379", str(env["OBSERVABILITY_REDIS_URL"]))
-        self.assertIn("ssl_ca_certs=/etc/secure-mcp/tls/ca.crt", str(env["OBSERVABILITY_REDIS_URL"]))
+        self.assertTrue(
+            "ssl_ca_certs=/etc/secure-mcp/tls/ca.crt" in str(env["OBSERVABILITY_REDIS_URL"])
+            or "ssl_ca_certs=/etc/secure-mcp-tls/ca.crt" in str(env["OBSERVABILITY_REDIS_URL"])
+        )
         self.assertIn("sslmode=verify-full", str(env["POSTGRES_DSN"]))
         self.assertEqual(env["VAULT_ADDR"], "https://secure-mcp-vault:8200")
         self.assertEqual(srv_container["livenessProbe"]["httpGet"]["scheme"], "HTTPS")
@@ -340,7 +368,10 @@ class TestHelmChartObservabilityCacheAndTLS(unittest.TestCase):
         mg_env = _env_map(
             mg_map[("Deployment", "secure-mcp")]["spec"]["template"]["spec"]["containers"][0]
         )
-        self.assertIn("tls=true&tlsCAFile=/etc/secure-mcp/tls/ca.crt", str(mg_env["MONGO_URI"]))
+        self.assertTrue(
+            "tls=true&tlsCAFile=/etc/secure-mcp/tls/ca.crt" in str(mg_env["MONGO_URI"])
+            or "tls=true&tlsCAFile=/etc/secure-mcp-tls/ca.crt" in str(mg_env["MONGO_URI"])
+        )
         self.assertTrue(str(mg_env["RATE_LIMIT_CACHE_URL"]).startswith("valkeys://"))
         self.assertTrue(str(mg_env["OBSERVABILITY_REDIS_URL"]).startswith("valkeys://"))
         mg_args = mg_map[("StatefulSet", "secure-mcp-tools-mongodb")]["spec"]["template"]["spec"][

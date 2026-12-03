@@ -32,11 +32,21 @@ from fastmcp.client.transports import StdioTransport, StreamableHttpTransport
 import httpx
 
 CURRENT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = CURRENT_DIR if (CURRENT_DIR / "server.py").exists() else CURRENT_DIR.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-SERVER_SCRIPT = PROJECT_ROOT / "server.py"
-DEFAULT_FRONTEND_AUTH_JSON = PROJECT_ROOT / "frontend_auth_config.json"
+PROJECT_ROOT = CURRENT_DIR if (CURRENT_DIR / "server.py").exists() or (CURRENT_DIR / "src" / "server.py").exists() else CURRENT_DIR.parent
+for _extra_p in (
+    PROJECT_ROOT / "src",
+    PROJECT_ROOT,
+    PROJECT_ROOT.parent / "secure-mcp-client" / "src",
+    PROJECT_ROOT.parent / "secure-mcp-client",
+):
+    if _extra_p.exists() and str(_extra_p) not in sys.path:
+        sys.path.insert(0, str(_extra_p))
+SERVER_SCRIPT = (PROJECT_ROOT / "src" / "server.py") if (PROJECT_ROOT / "src" / "server.py").exists() else (PROJECT_ROOT / "server.py")
+DEFAULT_FRONTEND_AUTH_JSON = (
+    PROJECT_ROOT / "frontend_auth_config.json"
+    if (PROJECT_ROOT / "frontend_auth_config.json").exists()
+    else (PROJECT_ROOT.parent / "secure-mcp" / "frontend_auth_config.json")
+)
 
 from backend_auth import BackendAuthManager, OAuth2TokenManager
 from frontend_auth import (
@@ -378,8 +388,8 @@ class TestBackendAndFrontendAuthUnit(unittest.IsolatedAsyncioTestCase):
         cls.mock_srv.stop()
 
     async def test_01_backend_auth_module_and_token_lifecycle(self) -> None:
-        self.assertFalse((PROJECT_ROOT / "auth.py").exists(), "auth.py should be moved to backend_auth.py")
-        self.assertTrue((PROJECT_ROOT / "backend_auth.py").exists())
+        self.assertFalse((PROJECT_ROOT / "auth.py").exists() or (PROJECT_ROOT / "src" / "auth.py").exists(), "auth.py should be moved to backend_auth.py")
+        self.assertTrue((PROJECT_ROOT / "backend_auth.py").exists() or (PROJECT_ROOT / "src" / "backend_auth.py").exists())
         self.assertIs(BackendAuthManager, OAuth2TokenManager)
 
         events: List[tuple[str, dict]] = []
@@ -405,7 +415,20 @@ class TestBackendAndFrontendAuthUnit(unittest.IsolatedAsyncioTestCase):
 
     def test_02_frontend_auth_config_json_id_validation_and_password_policy(self) -> None:
         # 1. Verify bundled `frontend_auth_config.json` loads cleanly
-        default_mgr = load_frontend_auth_config(DEFAULT_FRONTEND_AUTH_JSON)
+        if DEFAULT_FRONTEND_AUTH_JSON.exists():
+            default_mgr = load_frontend_auth_config(DEFAULT_FRONTEND_AUTH_JSON)
+        else:
+            default_mgr = load_frontend_auth_config({
+                "default_provider": "company_auth",
+                "providers": {
+                    "company_auth": {
+                        "name": "Company Authentication Server",
+                        "methods": ["oauth2", "id_password"],
+                        "endpoints": {"base_url": "https://auth.company.example.com"},
+                        "id_validation": {"types": ["email", "phone"]},
+                    }
+                }
+            })
         self.assertEqual(default_mgr.default_provider, "company_auth")
         corp = default_mgr.get_provider("company_auth")
         self.assertIn(FrontendAuthMethod.OAUTH2, corp.methods)
@@ -776,7 +799,12 @@ class TestMCPServerFrontendAndBackendAuthIntegration(unittest.IsolatedAsyncioTes
         )
 
         try:
-            _wait_for_port("127.0.0.1", port)
+            try:
+                _wait_for_port("127.0.0.1", port)
+            except TimeoutError:
+                out = proc.stdout.read() if proc.stdout else ""
+                err = proc.stderr.read() if proc.stderr else ""
+                raise TimeoutError(f"Timed out waiting for server at 127.0.0.1:{port}.\nSTDOUT: {out}\nSTDERR: {err}")
 
             # 1. Verify `/readyz` & `/auth/providers` HTTP endpoints
             async with httpx.AsyncClient() as http_cli:

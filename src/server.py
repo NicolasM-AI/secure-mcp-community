@@ -27,10 +27,10 @@ try:
     from mcp.server.fastmcp import FastMCP
 except ImportError:
     try:
-        from mcp.server.mcpserver import MCPServer as FastMCP
+        from fastmcp import FastMCP
     except ImportError:
         try:
-            from fastmcp import FastMCP
+            from mcp.server.mcpserver import MCPServer as FastMCP
         except ImportError:
             raise ImportError(
                 "Could not import FastMCP or MCPServer. Please ensure 'mcp' is installed."
@@ -1058,12 +1058,9 @@ def create_universal_mcp_server(
 
     init_kwargs: Dict[str, Any] = {}
     init_sig = inspect.signature(FastMCP.__init__)
-    has_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in init_sig.parameters.values()
-    )
-    if "host" in init_sig.parameters or has_var_kw:
+    if "host" in init_sig.parameters and init_sig.parameters["host"].kind != inspect.Parameter.VAR_KEYWORD:
         init_kwargs["host"] = resolved_host
-    if "port" in init_sig.parameters or has_var_kw:
+    if "port" in init_sig.parameters and init_sig.parameters["port"].kind != inspect.Parameter.VAR_KEYWORD:
         init_kwargs["port"] = resolved_port
 
     server = FastMCP(
@@ -2084,14 +2081,25 @@ def create_universal_mcp_server(
     @server.tool(
         name="search_tools",
         description=(
-            "Search tools matching a text or semantic query from a database or local JSON file. "
-            "Returns a dict containing 'tools' (list of dicts with name, description, method, url, "
-            "auth_method, input, output, annotations) and 'total'."
+            "Search tools matching a text or semantic query, or filter by keys (name, tags, method, etc.). "
+            "Supports block projection (block='connection') to retrieve specific blocks. "
+            "Returns a dict containing 'tools' and 'total'."
         ),
     )
     async def search_tools(
-        query: str,
+        query: Optional[str] = None,
         limit: int = 10,
+        offset: int = 0,
+        name: Optional[str] = None,
+        tags: Optional[Union[str, List[str]]] = None,
+        method: Optional[str] = None,
+        category: Optional[str] = None,
+        group: Optional[str] = None,
+        author: Optional[str] = None,
+        editor: Optional[str] = None,
+        version: Optional[str] = None,
+        block: Optional[str] = None,
+        blocks: Optional[List[str]] = None,
         frontend_auth: Optional[Dict[str, Any]] = None,
         agent_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -2099,11 +2107,37 @@ def create_universal_mcp_server(
         Args:
             query: Search query matched against tool names/descriptions (or pgvector embeddings).
             limit: Maximum number of matching tools to return (default: 10).
+            offset: Starting index for pagination (default: 0).
+            name: Case-insensitive tool name filter.
+            tags: Tag string or list of tags that matching tools must include.
+            method: HTTP method filter (e.g. GET, POST).
+            category: Tool category filter.
+            group: Tool group filter.
+            author: Tool author filter.
+            editor: Tool editor filter.
+            version: Tool version filter.
+            block: Single block to project (e.g. 'connection' or 'identity').
+            blocks: List of blocks to project (e.g. ['identity', 'connection']).
             frontend_auth: Optional third-party frontend authentication credentials/session.
             agent_context: Optional dict with 'agent_id' and 'agent_token' for onboarded agent checks.
         """
         t0 = time.perf_counter()
         aid, atok, aip = _extract_agent_credentials(agent_context=agent_context)
+        req_params = {
+            "query": query,
+            "limit": limit,
+            "offset": offset,
+            "name": name,
+            "tags": tags,
+            "method": method,
+            "category": category,
+            "group": group,
+            "author": author,
+            "editor": editor,
+            "version": version,
+            "block": block,
+            "blocks": blocks,
+        }
         if fe_auth_facade is not None:
             try:
                 fe_sess = await fe_auth_facade.authenticate_tool_call(
@@ -2116,7 +2150,7 @@ def create_universal_mcp_server(
                     http_method="MCP",
                     ip=aip,
                     agent_id=aid,
-                    input_params={"query": query, "limit": limit},
+                    input_params=req_params,
                     output_params=err_out,
                     status_code=err_out.get("status_code", 401),
                     success=False,
@@ -2143,7 +2177,7 @@ def create_universal_mcp_server(
                 agent_id=aid,
                 user_id=fe_sess.user_id if fe_sess else None,
                 session_id=fe_sess.session_id if fe_sess else None,
-                input_params={"query": query, "limit": limit},
+                input_params=req_params,
                 output_params=err_out,
                 status_code=err_out.get("status_code", 403),
                 success=False,
@@ -2154,7 +2188,21 @@ def create_universal_mcp_server(
             )
             return err_out
         try:
-            raw = tool_registry.search(query=query, limit=limit)
+            raw = tool_registry.search(
+                query=query,
+                limit=limit,
+                offset=offset,
+                name=name,
+                tags=tags,
+                method=method,
+                category=category,
+                group=group,
+                author=author,
+                editor=editor,
+                version=version,
+                block=block,
+                blocks=blocks,
+            )
         except Exception as exc:
             obs_mgr.record_system_event(
                 SystemEventCategory.DATABASE_FAILURE,
@@ -2164,10 +2212,14 @@ def create_universal_mcp_server(
                 agent_id=aid,
             )
             raise
-        formatted = [_format_tool_entry(t) for t in raw.get("tools", [])]
+        if block or blocks:
+            formatted = raw.get("tools", [])
+        else:
+            formatted = [_format_tool_entry(t) for t in raw.get("tools", [])]
         out = {
             "tools": formatted,
-            "total": len(formatted),
+            "total": raw.get("total", len(formatted)),
+            "offset": raw.get("offset", offset),
         }
         obs_mgr.record_tool_call(
             tool_name="search_tools",
@@ -2176,7 +2228,7 @@ def create_universal_mcp_server(
             agent_id=aid,
             user_id=fe_sess.user_id if fe_sess else None,
             session_id=fe_sess.session_id if fe_sess else None,
-            input_params={"query": query, "limit": limit},
+            input_params=req_params,
             output_params={"total": out["total"]},
             status_code=200,
             success=True,
@@ -2957,6 +3009,22 @@ def create_universal_mcp_server(
     server.call_from_config_sync = call_from_config_sync
     server.call_api_from_config = call_api_from_config
     server.call_api_from_config_sync = call_api_from_config_sync
+
+    if not hasattr(server, "streamable_http_app"):
+        def _streamable_http_app(*args: Any, **kwargs: Any) -> Any:
+            if hasattr(server, "http_app"):
+                kwargs.setdefault("transport", "streamable-http")
+                return server.http_app(**kwargs)
+            raise AttributeError("streamable_http_app is not supported on this MCP server instance")
+        server.streamable_http_app = _streamable_http_app
+
+    if not hasattr(server, "sse_app"):
+        def _sse_app(*args: Any, **kwargs: Any) -> Any:
+            if hasattr(server, "http_app"):
+                kwargs.setdefault("transport", "sse")
+                return server.http_app(**kwargs)
+            raise AttributeError("sse_app is not supported on this MCP server instance")
+        server.sse_app = _sse_app
 
     return server
 

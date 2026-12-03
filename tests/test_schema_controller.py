@@ -16,17 +16,23 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 import unittest
 
 from fastmcp import Client
 from fastmcp.client.transports import StreamableHttpTransport
 
 CURRENT_DIR = Path(__file__).resolve().parent
-PROJECT_ROOT = CURRENT_DIR if (CURRENT_DIR / "server.py").exists() else CURRENT_DIR.parent
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-SERVER_SCRIPT = PROJECT_ROOT / "server.py"
+PROJECT_ROOT = CURRENT_DIR if (CURRENT_DIR / "server.py").exists() or (CURRENT_DIR / "src" / "server.py").exists() else CURRENT_DIR.parent
+for _extra_p in (
+    PROJECT_ROOT / "src",
+    PROJECT_ROOT,
+    PROJECT_ROOT.parent / "secure-mcp-client" / "src",
+    PROJECT_ROOT.parent / "secure-mcp-client",
+):
+    if _extra_p.exists() and str(_extra_p) not in sys.path:
+        sys.path.insert(0, str(_extra_p))
+SERVER_SCRIPT = (PROJECT_ROOT / "src" / "server.py") if (PROJECT_ROOT / "src" / "server.py").exists() else (PROJECT_ROOT / "server.py")
 
 from schema_controller import (
     DateTimeFormat,
@@ -48,14 +54,26 @@ def _find_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_for_port(host: str, port: int, timeout: float = 15.0) -> None:
+def _wait_for_port(host: str, port: int, timeout: float = 15.0, proc: Optional[subprocess.Popen] = None) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            stdout, stderr = proc.communicate(timeout=1.0)
+            raise RuntimeError(
+                f"Server process terminated prematurely with code {proc.returncode}.\n"
+                f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+            )
         try:
             with socket.create_connection((host, port), timeout=0.25):
                 return
         except OSError:
             time.sleep(0.1)
+    if proc is not None and proc.poll() is not None:
+        stdout, stderr = proc.communicate(timeout=1.0)
+        raise RuntimeError(
+            f"Server process terminated prematurely with code {proc.returncode}.\n"
+            f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
+        )
     raise TimeoutError(f"Timed out waiting for server at {host}:{port}")
 
 
@@ -475,7 +493,7 @@ class TestSchemaControllerMCPServerIntegration(unittest.IsolatedAsyncioTestCase)
         )
 
         try:
-            _wait_for_port("127.0.0.1", port)
+            _wait_for_port("127.0.0.1", port, proc=proc)
 
             # Verify programmatic `call_api_from_config` alias on `create_universal_mcp_server`
             local_srv = create_universal_mcp_server(tools_path=tools_path, mock_mode=True)
