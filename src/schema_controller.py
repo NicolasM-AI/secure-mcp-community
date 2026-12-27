@@ -1345,7 +1345,7 @@ class SchemaController:
         *,
         enabled: bool = True,
         tools: Optional[Iterable[Dict[str, Any]]] = None,
-        allow_call_override: bool = True,
+        allow_call_override: bool = False,
     ) -> None:
         self.enabled = enabled
         self.allow_call_override = allow_call_override
@@ -1844,8 +1844,15 @@ class SchemaController:
     ) -> SchemaValidationResult:
         """Validates an `inputs` dictionary against a `ToolSchemaPolicy`."""
         eff_enabled = self.enabled and policy.enabled
-        if enabled_override is not None and self.allow_call_override:
-            eff_enabled = bool(enabled_override)
+        if enabled_override is not None:
+            if self.allow_call_override:
+                eff_enabled = bool(enabled_override)
+            elif not enabled_override:
+                logger.warning(
+                    "Call override attempting to disable schema validation on tool '%s' "
+                    "was ignored because allow_call_override is disabled on the server.",
+                    policy.tool_name,
+                )
 
         if not eff_enabled:
             return SchemaValidationResult(
@@ -1958,8 +1965,24 @@ class SchemaController:
         1. Any registered tool definition in `ToolRegistry` whose `(method, url)` matches, and/or
         2. An explicit `schema_control` dictionary supplied on the call.
         """
-        if isinstance(schema_control, bool) and not schema_control and self.allow_call_override:
-            return SchemaValidationResult(valid=True, skipped=True)
+        if isinstance(schema_control, bool) and not schema_control:
+            if self.allow_call_override:
+                return SchemaValidationResult(valid=True, skipped=True)
+            logger.warning(
+                "Call override schema_control=False on call_api (%s %s) was ignored "
+                "because allow_call_override is disabled on the server.",
+                method,
+                url,
+            )
+        if isinstance(schema_control, dict) and schema_control.get("enabled") is False:
+            if self.allow_call_override:
+                return SchemaValidationResult(valid=True, skipped=True)
+            logger.warning(
+                "Call override schema_control.enabled=False on call_api (%s %s) was ignored "
+                "because allow_call_override is disabled on the server.",
+                method,
+                url,
+            )
         if not self.enabled and not isinstance(schema_control, dict):
             return SchemaValidationResult(valid=True, skipped=True)
 

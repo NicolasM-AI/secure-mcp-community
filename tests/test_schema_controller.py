@@ -590,7 +590,7 @@ class TestSchemaControllerMCPServerIntegration(unittest.IsolatedAsyncioTestCase)
                 self.assertEqual(len(self.upstream.received_requests), before_count + 2)
 
                 # 5. Optionality: tool with `"schema_control": {"enabled": false}` in JSON
-                #    or per-call `schema_control=False` bypasses validation cleanly
+                #    bypasses validation cleanly
                 uncontrolled = _unwrap_mcp(
                     await cli.call_tool(
                         "call_from_config",
@@ -602,7 +602,9 @@ class TestSchemaControllerMCPServerIntegration(unittest.IsolatedAsyncioTestCase)
                 )
                 self.assertEqual(uncontrolled["status_code"], 200)
 
-                bypassed = _unwrap_mcp(
+                # 6. Security invariant: by default, per-call `schema_control=False` CANNOT
+                #    disable validation configured on the tool/server (fails closed with 400)
+                attempted_bypass = _unwrap_mcp(
                     await cli.call_tool(
                         "call_api",
                         {
@@ -613,7 +615,8 @@ class TestSchemaControllerMCPServerIntegration(unittest.IsolatedAsyncioTestCase)
                         },
                     )
                 )
-                self.assertEqual(bypassed["status_code"], 200)
+                self.assertEqual(attempted_bypass["status_code"], 400)
+                self.assertEqual(attempted_bypass["error_code"], "schema_validation_failed")
         finally:
             proc.terminate()
             try:

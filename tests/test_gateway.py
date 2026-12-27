@@ -567,6 +567,8 @@ class TestGatewayServerMCPIntegration(unittest.IsolatedAsyncioTestCase):
         cls.upstream.stop()
 
     async def test_streamable_http_headers_tool_annotations_and_gateway_config(self) -> None:
+        if not HAVE_MCP_CLIENT:
+            self.skipTest("SecureMCPClient not available")
         # Prepare a temporary tools JSON directory with tool-level `rate_limiting` & `idempotency`
         fx_cfg = copy.deepcopy(_load_currency_tool_config())
         fx_cfg["tools"][0]["connection"]["url"] = (
@@ -797,7 +799,7 @@ class TestGatewayServerMCPIntegration(unittest.IsolatedAsyncioTestCase):
                         },
                     )
                 )
-                ok_eve = _unwrap(
+                deny_eve = _unwrap(
                     await client.call_tool(
                         "call_api",
                         {
@@ -809,7 +811,9 @@ class TestGatewayServerMCPIntegration(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(ok_bob["status_code"], 200)
                 self.assertEqual(deny_bob["status_code"], 429)
-                self.assertEqual(ok_eve["status_code"], 200)
+                # By default, trust_tool_args_context=False: rotating claimed user_id in
+                # gateway_context does NOT bypass rate limits (triggers 429).
+                self.assertEqual(deny_eve["status_code"], 429)
         finally:
             if os.path.exists(cfg_path):
                 os.remove(cfg_path)

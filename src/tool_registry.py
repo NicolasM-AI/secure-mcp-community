@@ -228,20 +228,29 @@ SOURCE_ALIASES = {
 }
 
 
+try:
+    from policy import PolicyStore
+except ImportError:
+    try:
+        from .policy import PolicyStore
+    except ImportError:
+        PolicyStore = None  # type: ignore[assignment,misc]
+
 class ToolRegistry:
     """Expose a list of API tools loaded from JSON, Redis, MongoDB/Firestore or PostgreSQL.
 
     Call init() once at server start-up (the constructor does it for you).
     """
 
-    def __init__(self, source: str, **options: Any):
+    def __init__(self, source: str, *, policy_store: Any = None, **options: Any):
+        self.policy_store = policy_store
         self.tools: list[dict] = []
         self.source = source
         self.options = options
-        self.init(source, **options)
+        self.init(source, policy_store=policy_store, **options)
 
     # ------------------------------------------------------------------ init
-    def init(self, source: str, **o: Any) -> None:
+    def init(self, source: str, *, policy_store: Any = None, **o: Any) -> None:
         """source: 'json' | 'redis' | 'mongodb' ('mongo') | 'firestore' | 'postgres' ('postgre') | 'memory'
         json      -> path=...
         redis     -> client=<redis.Redis>, collection='tools'  (hash name -> json, or a JSON string key)
@@ -250,6 +259,8 @@ class ToolRegistry:
         postgres  -> conn=<psycopg connection>, table='tools' (jsonb column 'definition')
         Optional for search: embed_fn=callable(str) -> list[float], vector_column='embedding'
         """
+        if policy_store is not None:
+            self.policy_store = policy_store
         norm_source = str(source or "").strip().lower()
         norm_source = SOURCE_ALIASES.get(norm_source, norm_source)
         loaders = {
@@ -263,10 +274,18 @@ class ToolRegistry:
         if norm_source not in loaders:
             raise ValueError(f"Unsupported source: {source}")
         self.source, self.options = norm_source, o
-        self.tools = [self._normalize(dict(t)) for t in loaders[norm_source](o)]
+        self.tools = [self._normalize(dict(t), policy_store=self.policy_store) for t in loaders[norm_source](o)]
+        if self.policy_store is not None:
+            for t in self.tools:
+                name = t.get("identity", {}).get("name")
+                if name:
+                    self.policy_store.ensure_tool_policy(name)
 
     def _load_memory(self, o):
-        return list(o.get("tools", []))
+        tools = o.get("tools")
+        if tools is None and isinstance(o.get("options"), dict):
+            tools = o.get("options", {}).get("tools")
+        return list(tools or [])
 
     @staticmethod
     def _extract_tools_from_data(data: Any) -> list[dict]:
@@ -344,7 +363,7 @@ class ToolRegistry:
 
     # ------------------------------------------------------------ annotations
     @staticmethod
-    def _normalize(tool: dict) -> dict:
+    def _normalize(tool: dict, policy_store: Any = None) -> dict:
         """Ensure identity.tags, errors, annotations, and gateway strategy blocks exist."""
         ident = dict(tool.get("identity") or {})
         ident["tags"] = normalize_tags(ident.get("tags"))
@@ -374,7 +393,49 @@ class ToolRegistry:
             tool.setdefault("idempotency", {"enabled": False, "scopes": []})
         if SchemaController is not None:
             SchemaController.normalize_tool_schema(tool)
+
+        t_name = ident.get("name")
+        if policy_store is not None and t_name:
+            try:
+                policy_store.ensure_tool_policy(t_name)
+            except Exception as _exc:
+                pass
+
         return tool
+
+    def get_tool(self, name: str) -> Optional[Dict[str, Any]]:
+        """Retrieves a single tool definition by identity.name (case-insensitive)."""
+        clean = str(name or "").strip().lower()
+        if not clean:
+            return None
+        for t in self.tools:
+            tname = (t.get("identity") or {}).get("name") or t.get("name")
+            if tname and str(tname).strip().lower() == clean:
+                return t
+        return None
+
+    def find_matching_tool(self, url: str, method: str = "GET") -> Optional[Dict[str, Any]]:
+        """Finds a registered tool whose connection url/template matches the target url."""
+        if not url:
+            return None
+        from urllib.parse import urlparse
+        target_parsed = urlparse(url)
+        target_path = target_parsed.path.rstrip("/")
+        m_upper = method.strip().upper()
+        for t in self.tools:
+            conn = t.get("connection") or {}
+            tool_method = str(conn.get("method") or "GET").strip().upper()
+            if tool_method != m_upper:
+                continue
+            tool_url = str(conn.get("url") or "")
+            tool_parsed = urlparse(tool_url)
+            if tool_parsed.netloc and target_parsed.netloc and tool_parsed.netloc.lower() != target_parsed.netloc.lower():
+                continue
+            t_path = tool_parsed.path.rstrip("/")
+            pattern = re.sub(r"\{\{?[a-zA-Z0-9_\-\.]+\}\}?", r"[^/]+", t_path)
+            if re.fullmatch(pattern, target_path) or t_path == target_path:
+                return t
+        return None
 
     # ------------------------------------------------------------------- list
     def list(self, limit: Optional[int] = None, offset: int = 0) -> dict:

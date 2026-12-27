@@ -548,12 +548,14 @@ class MCPGateway:
         db: Optional[InMemoryGatewayDatabase] = None,
         store_url: Optional[str] = None,
         store_options: Optional[Dict[str, Any]] = None,
+        trust_tool_args_context: bool = False,
     ) -> None:
         self.config_manager = config_manager or GatewayConfigManager()
         self.db = db or InMemoryGatewayDatabase(
             store_url=store_url,
             store_options=store_options,
         )
+        self.trust_tool_args_context = trust_tool_args_context
         self._limiters: Dict[Tuple[Any, ...], throttled_async.Throttled] = {}
         self._store_ref = self.db.memory_store
 
@@ -608,6 +610,7 @@ class MCPGateway:
         gateway_context: Optional[Dict[str, Any]] = None,
         tool_def: Optional[Dict[str, Any]] = None,
         is_write_action: Optional[bool] = None,
+        trust_tool_args_context: Optional[bool] = None,
     ) -> GatewayRequest:
         """
         Captures and normalizes an incoming MCP request, merging explicit arguments,
@@ -617,39 +620,48 @@ class MCPGateway:
         gw_ctx = dict(gateway_context) if isinstance(gateway_context, dict) else {}
         hdrs = {str(k): str(v) for k, v in (headers or {}).items()}
         hdrs_lc = {k.lower(): v for k, v in hdrs.items()}
+        trust_args = self.trust_tool_args_context if trust_tool_args_context is None else trust_tool_args_context
 
+        # 1. User ID: authenticated session / explicit parameter / transport header / runtime context
         eff_user_id = (
             user_id
-            or gw_ctx.get("user_id")
             or hdrs_lc.get("x-user-id")
             or hdrs_lc.get("x-mcp-user-id")
             or runtime_ctx.get("user_id")
-            or "anonymous"
         )
+        if not eff_user_id and trust_args:
+            eff_user_id = gw_ctx.get("user_id")
+        eff_user_id = eff_user_id or "anonymous"
+
+        # 2. Client IP: explicit parameter / transport header / runtime context
         eff_ip = (
             client_ip
-            or gw_ctx.get("ip")
-            or gw_ctx.get("client_ip")
             or (hdrs_lc["x-forwarded-for"].split(",")[0].strip() if "x-forwarded-for" in hdrs_lc else None)
             or hdrs_lc.get("x-real-ip")
             or runtime_ctx.get("ip")
-            or "127.0.0.1"
         )
+        if not eff_ip and trust_args:
+            eff_ip = gw_ctx.get("ip") or gw_ctx.get("client_ip")
+        eff_ip = eff_ip or "127.0.0.1"
+
+        # 3. Session ID: explicit parameter / transport header / runtime session
         eff_session = (
             session_id
-            or gw_ctx.get("session_id")
-            or gw_ctx.get("session")
             or hdrs_lc.get("mcp-session-id")
             or hdrs_lc.get("x-session-id")
             or runtime_ctx.get("session_id")
-            or "default_session"
         )
+        if not eff_session and trust_args:
+            eff_session = gw_ctx.get("session_id") or gw_ctx.get("session")
+        eff_session = eff_session or "default_session"
+
+        # 4. Idempotency Key
         eff_idem_key = (
             idempotency_key
-            or gw_ctx.get("idempotency_key")
             or hdrs_lc.get("idempotency-key")
             or hdrs_lc.get("x-idempotency-key")
             or runtime_ctx.get("idempotency_key")
+            or gw_ctx.get("idempotency_key")
         )
 
         combined_inputs: Dict[str, Any] = {}

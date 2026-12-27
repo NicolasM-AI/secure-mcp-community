@@ -1253,6 +1253,7 @@ class ToolRegistryClient:
             self._upload_postgres(prepared, replace=replace)
 
         names = [t["identity"]["name"] for t in prepared]
+        self._ensure_tool_policies(names)
         return {
             "success": True,
             "backend": self.backend,
@@ -1261,6 +1262,54 @@ class ToolRegistryClient:
             "tool_names": names,
             "replaced": replace,
         }
+
+    def _ensure_tool_policies(self, names: Sequence[str]) -> None:
+        """Sets an associated empty policy item in tool_policies table for newly defined tools."""
+        for name in names:
+            clean = str(name or "").strip()
+            if not clean:
+                continue
+            empty_policy = {
+                "policy_id": f"tpol_{clean}",
+                "type": "tool",
+                "tool_name": clean,
+                "enabled": True,
+                "is_empty": True,
+            }
+            try:
+                if self.backend == "redis" and self._redis_client is not None:
+                    self._redis_client.hsetnx("tool_policies", clean, json.dumps(empty_policy))
+                elif self.backend == "postgres" and self._postgres_conn is not None:
+                    with self._postgres_conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS tool_policies (
+                                tool_name VARCHAR(128) PRIMARY KEY,
+                                definition JSONB NOT NULL,
+                                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                            );
+                            INSERT INTO tool_policies (tool_name, definition)
+                            VALUES (%s, %s)
+                            ON CONFLICT (tool_name) DO NOTHING;
+                            """,
+                            (clean, json.dumps(empty_policy)),
+                        )
+                    self._postgres_conn.commit()
+                elif self.backend == "mongodb" and self._mongo_collection is not None:
+                    db = self._mongo_collection.database
+                    col = db["tool_policies"]
+                    col.update_one(
+                        {"tool_name": clean},
+                        {"$setOnInsert": empty_policy},
+                        upsert=True,
+                    )
+                elif self.backend == "firestore" and self._firestore_client is not None:
+                    col = self._firestore_client.collection("tool_policies")
+                    doc_ref = col.document(clean)
+                    if not doc_ref.get().exists:
+                        doc_ref.set(empty_policy)
+            except Exception as exc:
+                logger.debug("Could not ensure empty tool policy for '%s': %s", clean, exc)
 
     def upload_tool(
         self,

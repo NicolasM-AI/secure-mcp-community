@@ -424,7 +424,11 @@ class TestBackendAndFrontendAuthUnit(unittest.IsolatedAsyncioTestCase):
                     "company_auth": {
                         "name": "Company Authentication Server",
                         "methods": ["oauth2", "id_password"],
-                        "endpoints": {"base_url": "https://auth.company.example.com"},
+                        "endpoints": {
+                            "base_url": "https://auth.company.example.com",
+                            "login": "https://auth.company.example.com/login",
+                            "token": "https://auth.company.example.com/oauth/token",
+                        },
                         "id_validation": {"types": ["email", "phone"]},
                     }
                 }

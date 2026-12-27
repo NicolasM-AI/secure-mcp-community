@@ -387,6 +387,7 @@ class TestToolCallAndSystemObservabilityIntegration(unittest.IsolatedAsyncioTest
             registry=reg,
             agent_onboarding=self.onboarding,
             gateway_config=gw_cfg,
+            trust_tool_args_context=True,
         )
         self.obs_mgr: ObservabilityManager = self.server.observability
         self.obs_client: ObservabilityClient = self.server.get_observability_client()
@@ -642,6 +643,7 @@ class TestObservabilityClientExportersAndHTTPServer(unittest.IsolatedAsyncioTest
             api_base_url=self.upstream.base_url,
             host="127.0.0.1",
             port=self.http_port,
+            trust_tool_args_context=True,
             registry=ToolRegistry(
                 source="memory",
                 tools=[

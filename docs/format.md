@@ -28,7 +28,7 @@ Ce document décrit les règles de syntaxe, les schémas attendus, les alias pri
 
 ## 2. `tools.json` — Définitions d'outils et contrôle de schéma
 
-Chargé via `--tools-path` (`TOOLS_PATH`), importé en base via `tool_registry_client.py`, ou transmis directement à `call_from_config`.
+Chargé via `--tools-path` (`TOOLS_PATH`), importé en base via `src/tool_registry_client.py`, ou transmis directement à `call_from_config`.
 
 ### 2.1 Formes racines acceptées
 

@@ -20,6 +20,9 @@ FrontendAuthFacade       (src/frontend_auth.py, src/frontend_auth_config.py)
 PermissionController     (src/agent_onboarding.py, src/agent_permissioning.py)
   │  Verifies onboarded agent identity & per-tool / per-endpoint permissions
   ▼
+PolicyManager            (src/policy.py)
+  │  Evaluates GlobalPolicy & ToolPolicy: auth requirements, registry-only, server-side HITL approval gates
+  ▼
 SchemaController         (src/schema_controller.py)
   │  Enforces declarative input types & constraints BEFORE outbound I/O
   ▼
@@ -27,7 +30,7 @@ MCPGateway               (src/gateway.py, src/gateway_config_manager.py)
   │  Applies throttling, rate_limiting (throttled-py), & idempotency across 5 scopes
   ▼
 ProxyService             (src/generic_proxy.py, src/query_param_handler.py, src/backend_auth.py)
-  │  Interpolates URL placeholders, resolves OAuth2/Vault/GCP secrets, executes HTTP/2 request
+  │  Validates SSRF safety, interpolates URL placeholders, resolves OAuth2/Vault/GCP secrets, executes HTTP/2 request
   ▼
 ObservabilityManager     (src/observability.py)
      Records secret-redacted tool-call & system health telemetry into an isolated store
@@ -43,18 +46,22 @@ ObservabilityManager     (src/observability.py)
 secure-mcp-community/
 ├── src/
 │   ├── server.py                  # FastMCP server factory (create_universal_mcp_server), MCP tools & CLI
-│   ├── generic_proxy.py           # Async HTTP/2 ProxyService, URL placeholder extraction/interpolation, error mapping
+│   ├── generic_proxy.py           # Async HTTP/2 ProxyService, URL placeholder extraction/interpolation, SSRF protection
 │   ├── query_param_handler.py     # UrlQueryParameterHandler separating query-string vs JSON body params across all HTTP methods
 │   ├── tool_registry.py           # Multi-backend ToolRegistry (JSON file/dir, Redis, MongoDB, Firestore, Postgres/pgvector, memory)
+│   ├── tool_registry_client.py    # CLI & client to upload, validate, and inspect tools in any supported backend
 │   ├── backend_auth.py            # Task-safe OAuth2TokenManager / BackendAuthManager with caching & 401 auto-renewal
 │   ├── frontend_auth.py           # Third-party IdP authentication facade (OAuth2, PKCE, ID+password, MFA, introspection)
 │   ├── frontend_auth_config.py    # Config parser, workflow definitions, validated_id_types & password_policy
 │   ├── agent_onboarding.py        # AgentIdentity, AgentOnboardingPolicy & POST /agents/onboard validator
 │   ├── agent_permissioning.py     # AgentPermissioning, PermissionController & PermissionRequestHandler
+│   ├── policy.py                  # Policy framework (Policy, GlobalPolicy, ToolPolicy, PolicyBehavior, PolicyStore, PolicyManager, HITL approvals)
 │   ├── schema_controller.py       # Declarative input validator (types, ranges, regex, IBAN MOD-97, email, phone, edit distance)
 │   ├── gateway_config_manager.py  # Throttling, rate-limiting & idempotency policy parser and scope merger
 │   ├── gateway.py                 # MCPGateway & InMemoryGatewayDatabase / Redis-Valkey rate-limit execution
 │   ├── observability.py           # Isolated ObservabilityDatabase (separate Redis/Valkey or memory) & ObservabilityManager
+│   ├── observability_client.py    # ObservabilityClient & exporters (Kibana, Grafana, Elasticsearch, Splunk, Arize Phoenix)
+│   ├── search_tools.py            # BM25 & keyword search engine across tools metadata
 │   ├── secret_manager.py          # Unified Google Cloud Secret Manager (gcp) & HashiCorp Vault (KV v1/v2) client
 │   └── tls_utils.py               # Shared TLS 1.2+, custom CA bundle, mTLS & datastore URL TLS helpers
 ├── tests/
@@ -62,8 +69,10 @@ secure-mcp-community/
 │   ├── test_auth.py               # Backend OAuth2 & frontend auth facade unit + MCP integration tests
 │   ├── test_gateway.py            # Gateway scopes, throttling, rate-limiting & idempotency tests
 │   ├── test_observability.py      # Telemetry redaction, isolated DB & observability HTTP endpoint tests
+│   ├── test_policy.py             # Policy hierarchy, store, overrides, HITL approvals & registry-only tests
 │   ├── test_schema_controller.py  # Declarative input schema validation tests
 │   ├── test_server.py             # End-to-end Streamable HTTP & stdio MCP server test suite
+│   ├── test_ssrf_protection.py    # SSRF protection, loopback/private/metadata blocking & redirect guard tests
 │   ├── test_tls_and_helm_chart.py # TLS 1.2+, mTLS, CA bundle & zero-cleartext deployment tests
 │   ├── test_tool_registry_client.py # ToolRegistry normalization & multi-backend tests
 │   └── test_url_placeholders.py   # URL placeholder mapping, RFC 3986 encoding & null-rejection tests
@@ -124,6 +133,8 @@ PYTHONPATH=src uv run python -m unittest tests/test_auth.py -v
 PYTHONPATH=src uv run python -m unittest tests/test_agent_onboarding.py -v
 PYTHONPATH=src uv run python -m unittest tests/test_observability.py -v
 PYTHONPATH=src uv run python -m unittest tests/test_tls_and_helm_chart.py -v
+PYTHONPATH=src uv run python -m unittest tests/test_policy.py -v
+PYTHONPATH=src uv run python -m unittest tests/test_ssrf_protection.py -v
 ```
 
 *(Note: `tests/test_server.py`, `tests/test_tool_registry_client.py`, and parts of `tests/test_tls_and_helm_chart.py` may also check for optional sibling directories such as `../test_tool_library`, `../secure-mcp-client`, or `../secure-mcp-helm-charts` if present in the parent workspace.)*

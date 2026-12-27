@@ -3,7 +3,9 @@ import re
 import json
 import logging
 import asyncio
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+import socket
+import ipaddress
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
 from urllib.parse import parse_qs, quote, urlsplit, urlunsplit
 import httpx
 from fastmcp import FastMCP
@@ -56,6 +58,191 @@ LIMITS = httpx.Limits(max_connections=1000, max_keepalive_connections=200)
 
 # Canonical URL placeholder pattern (supports `{param}`, `{{param}}`, hyphens, underscores, and dots)
 URL_PLACEHOLDER_RE = re.compile(r"\{+([a-zA-Z0-9_.\-]+)\}+")
+
+class SSRFBlockedError(httpx.RequestError):
+    """Raised when an outbound HTTP request or redirect is blocked by SSRF protection."""
+    pass
+
+FORBIDDEN_HOSTNAMES: Set[str] = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+    "instance-data.ec2.internal",
+    "localhost",
+    "ip6-localhost",
+    "ip6-loopback",
+}
+
+FORBIDDEN_DOMAIN_SUFFIXES: Tuple[str, ...] = (
+    ".localhost",
+    ".local",
+    ".internal",
+    ".intranet",
+    ".corp",
+    ".arpa",
+    ".lan",
+    ".home",
+    ".localdomain",
+)
+
+BLOCKED_IP_NETWORKS = (
+    # IPv4 Private / Loopback / Link-Local / Reserved / CGNAT / Benchmark
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("100.64.0.0/10"),       # CGNAT (RFC 6598)
+    ipaddress.ip_network("127.0.0.0/8"),        # Loopback
+    ipaddress.ip_network("169.254.0.0/16"),     # Link-Local / Cloud Metadata
+    ipaddress.ip_network("172.16.0.0/12"),      # RFC 1918 Private
+    ipaddress.ip_network("192.0.0.0/24"),       # IETF Protocol Assignments
+    ipaddress.ip_network("192.0.2.0/24"),       # TEST-NET-1
+    ipaddress.ip_network("192.168.0.0/16"),     # RFC 1918 Private
+    ipaddress.ip_network("198.18.0.0/15"),      # Benchmarking
+    ipaddress.ip_network("198.51.100.0/24"),    # TEST-NET-2
+    ipaddress.ip_network("203.0.113.0/24"),     # TEST-NET-3
+    ipaddress.ip_network("224.0.0.0/4"),        # Multicast
+    ipaddress.ip_network("240.0.0.0/4"),        # Reserved
+    ipaddress.ip_network("255.255.255.255/32"), # Broadcast
+    # IPv6
+    ipaddress.ip_network("::/128"),             # Unspecified
+    ipaddress.ip_network("::1/128"),            # Loopback
+    ipaddress.ip_network("fc00::/7"),           # Unique Local (ULA)
+    ipaddress.ip_network("fe80::/10"),          # Link-Local
+    ipaddress.ip_network("ff00::/8"),           # Multicast
+    ipaddress.ip_network("2001:db8::/32"),      # Documentation
+    ipaddress.ip_network("64:ff9b:1::/48"),     # Local IPv4/IPv6 translation
+)
+
+
+def is_url_ssrf_safe(
+    url: str,
+    *,
+    allow_internal_ips: bool = False,
+    allowed_hosts: Optional[Iterable[str]] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validates whether an outbound destination URL is safe from SSRF attacks,
+    blocking loopback, private RFC 1918, link-local / cloud metadata (169.254.169.254),
+    and reserved IP ranges, as well as internal hostnames and DNS rebinding targets.
+    """
+    if allow_internal_ips:
+        return True, None
+
+    if not url or not isinstance(url, str):
+        return False, "Empty or invalid URL"
+
+    try:
+        parsed = urlsplit(url)
+    except Exception as exc:
+        return False, f"Malformed URL: {exc}"
+
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        return False, f"Unsupported scheme '{parsed.scheme}'; only 'http' and 'https' are allowed"
+
+    netloc = parsed.netloc.strip()
+    if not netloc:
+        return False, "URL missing host/netloc"
+
+    raw_hostname = parsed.hostname
+    if not raw_hostname:
+        return False, "URL missing hostname"
+
+    raw_hostname = raw_hostname.strip().lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    allowed_set: Set[str] = set()
+    allowed_hostnames: Set[str] = set()
+    if allowed_hosts:
+        for ah in allowed_hosts:
+            if ah:
+                ah_clean = str(ah).strip().lower()
+                allowed_set.add(ah_clean)
+                if ":" not in ah_clean:
+                    allowed_hostnames.add(ah_clean)
+
+    # Allow exact match on netloc (host:port), host:port, or hostname
+    if (
+        netloc.lower() in allowed_set
+        or f"{raw_hostname}:{port}" in allowed_set
+        or raw_hostname in allowed_hostnames
+    ):
+        return True, None
+
+    # Check forbidden hostnames and domain suffixes
+    if raw_hostname in FORBIDDEN_HOSTNAMES:
+        return False, f"Access to internal or cloud metadata hostname '{raw_hostname}' is forbidden"
+
+    for suffix in FORBIDDEN_DOMAIN_SUFFIXES:
+        if raw_hostname.endswith(suffix):
+            return False, f"Access to internal domain suffix '{suffix}' is forbidden"
+
+    def _check_ip(ip_obj: Union[ipaddress.IPv4Address, ipaddress.IPv6Address]) -> Tuple[bool, Optional[str]]:
+        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+            ip_obj = ip_obj.ipv4_mapped
+
+        if ip_obj.is_loopback:
+            return False, f"IP '{ip_obj}' is a loopback address"
+        if ip_obj.is_private:
+            return False, f"IP '{ip_obj}' is a private network address"
+        if ip_obj.is_link_local:
+            return False, f"IP '{ip_obj}' is a link-local address (metadata/APIPA)"
+        if ip_obj.is_multicast:
+            return False, f"IP '{ip_obj}' is a multicast address"
+        if ip_obj.is_reserved:
+            return False, f"IP '{ip_obj}' is a reserved address"
+        if ip_obj.is_unspecified:
+            return False, f"IP '{ip_obj}' is an unspecified address"
+
+        for blocked_net in BLOCKED_IP_NETWORKS:
+            if ip_obj in blocked_net:
+                return False, f"IP '{ip_obj}' is within restricted network {blocked_net}"
+
+        return True, None
+
+    # Direct IP literal detection (decimal int, hex, standard IPv4 / IPv6)
+    direct_ip_to_check: Optional[Union[ipaddress.IPv4Address, ipaddress.IPv6Address]] = None
+    if raw_hostname.isdigit():
+        try:
+            direct_ip_to_check = ipaddress.ip_address(int(raw_hostname))
+        except Exception:
+            pass
+    elif raw_hostname.startswith(("0x", "0X")):
+        try:
+            direct_ip_to_check = ipaddress.ip_address(int(raw_hostname, 16))
+        except Exception:
+            pass
+    else:
+        try:
+            direct_ip_to_check = ipaddress.ip_address(raw_hostname)
+        except ValueError:
+            pass
+
+    if direct_ip_to_check is not None:
+        return _check_ip(direct_ip_to_check)
+
+    # DNS pre-resolution to prevent DNS rebinding attacks
+    try:
+        addr_infos = socket.getaddrinfo(raw_hostname, port, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        return False, f"DNS resolution failed for hostname '{raw_hostname}': {exc}"
+    except Exception as exc:
+        return False, f"Error resolving hostname '{raw_hostname}': {exc}"
+
+    if not addr_infos:
+        return False, f"No IP addresses resolved for hostname '{raw_hostname}'"
+
+    for addr in addr_infos:
+        sockaddr = addr[4]
+        ip_str = sockaddr[0]
+        try:
+            resolved_ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False, f"Resolved invalid IP address '{ip_str}'"
+        safe, reason = _check_ip(resolved_ip)
+        if not safe:
+            return False, reason
+
+    return True, None
 
 INTERNAL_CONTEXT_KEYS: Tuple[str, ...] = (
     "token",
@@ -311,13 +498,59 @@ class ProxyService:
         self,
         schema_controller: Optional[SchemaController] = None,
         verify: Optional[Any] = None,
+        follow_redirects: bool = False,
+        ssrf_protection: bool = False,
+        allow_internal_ips: bool = False,
+        ssrf_allowed_hosts: Optional[Iterable[str]] = None,
     ):
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._verify = verify
+        self.follow_redirects = follow_redirects
+        self.ssrf_protection = ssrf_protection
+        self.allow_internal_ips = allow_internal_ips
+        self.ssrf_allowed_hosts: Set[str] = set()
+        if ssrf_allowed_hosts:
+            self.add_allowed_hosts(ssrf_allowed_hosts)
         self.schema_controller: Optional[SchemaController] = (
-            schema_controller if schema_controller is not None else SchemaController(enabled=True)
+            schema_controller
+            if schema_controller is not None
+            else SchemaController(enabled=True, allow_call_override=True)
         )
+
+    def add_allowed_hosts(self, hosts: Iterable[str]) -> None:
+        """Adds hostnames or host:port strings to the SSRF allowlist."""
+        for h in hosts:
+            if h:
+                self.ssrf_allowed_hosts.add(str(h).strip().lower())
+
+    def register_tool_allowed_hosts(self, tool_def: Dict[str, Any]) -> None:
+        """Extracts destination host/netloc from a tool definition and adds to allowed hosts."""
+        if isinstance(tool_def, dict):
+            c_url = tool_def.get("connection", {}).get("url")
+            if c_url:
+                p_tool = urlsplit(c_url)
+                if p_tool.netloc:
+                    self.ssrf_allowed_hosts.add(p_tool.netloc.lower())
+                if p_tool.hostname and not p_tool.port:
+                    self.ssrf_allowed_hosts.add(p_tool.hostname.lower())
+
+    async def _verify_redirect(self, response: httpx.Response) -> None:
+        """Event hook invoked on HTTP redirects to validate destination safety."""
+        if self.ssrf_protection and not self.allow_internal_ips and response.is_redirect:
+            location = response.headers.get("location")
+            if location:
+                redirect_url = str(response.url.join(location))
+                safe, reason = is_url_ssrf_safe(
+                    redirect_url,
+                    allow_internal_ips=self.allow_internal_ips,
+                    allowed_hosts=self.ssrf_allowed_hosts,
+                )
+                if not safe:
+                    raise SSRFBlockedError(
+                        f"SSRF protection blocked redirect to '{redirect_url}': {reason}",
+                        request=response.request,
+                    )
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -339,12 +572,17 @@ class ProxyService:
             except ImportError:
                 enable_http2 = False
 
+            event_hooks: Dict[str, List[Any]] = {}
+            if self.follow_redirects:
+                event_hooks["response"] = [self._verify_redirect]
+
             self._client = httpx.AsyncClient(
                 timeout=TIMEOUT,
                 limits=LIMITS,
-                follow_redirects=True,
+                follow_redirects=self.follow_redirects,
                 http2=enable_http2,  # Enable HTTP/2 for better performance where supported
                 verify=resolve_httpx_verify(self._verify),
+                event_hooks=event_hooks,
             )
             self._client_loop = current_loop
         return self._client
@@ -404,6 +642,22 @@ class ProxyService:
         elif params is not None:
             effective_params = params
 
+        # Enforce SSRF protection before dispatching
+        if self.ssrf_protection and not self.allow_internal_ips:
+            safe, reason = is_url_ssrf_safe(
+                effective_url,
+                allow_internal_ips=self.allow_internal_ips,
+                allowed_hosts=self.ssrf_allowed_hosts,
+            )
+            if not safe:
+                logger.warning(f"SSRF protection blocked request to '{effective_url}': {reason}")
+                return {
+                    "status_code": 403,
+                    "error": f"SSRF protection blocked request to '{effective_url}': {reason}",
+                    "error_code": "ssrf_blocked",
+                    "success": False,
+                }
+
         try:
             logger.info(f"Dispatching {method} to {effective_url}")
             
@@ -428,6 +682,14 @@ class ProxyService:
                 "success": response.is_success
             }
 
+        except SSRFBlockedError as exc:
+            logger.warning(f"SSRF blocked during request: {exc}")
+            return {
+                "status_code": 403,
+                "error": str(exc),
+                "error_code": "ssrf_blocked",
+                "success": False,
+            }
         except httpx.RequestError as exc:
             logger.error(f"Request failed: {exc}")
             return {
@@ -625,6 +887,8 @@ class ProxyService:
             status_code = int(resp.get("status_code", 500))
             resp["http_code"] = status_code
             resp["result"] = resp.get("data")
+            if resp.get("error_code") == "ssrf_blocked":
+                return resp
             if not resp.get("success", False):
                 err_info = resolve_tool_execution_error(
                     tool_def,

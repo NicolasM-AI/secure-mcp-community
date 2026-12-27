@@ -64,13 +64,26 @@ class _FakeRedis:
     def delete(self, key: str) -> int:
         return 1 if self._store.pop(key, None) is not None else 0
 
-    def hset(self, key: str, mapping: Dict[str, str]) -> int:
+    def hset(
+        self,
+        key: str,
+        field: Optional[Union[str, Dict[str, str]]] = None,
+        value: Optional[str] = None,
+        mapping: Optional[Dict[str, str]] = None,
+    ) -> int:
         bucket = self._store.setdefault(key, {})
         if not isinstance(bucket, dict):
             raise TypeError("WRONGTYPE Operation against a key holding the wrong kind of value")
-        added = sum(1 for k in mapping if k not in bucket)
-        for k, v in mapping.items():
-            bucket[k] = v.encode("utf-8")
+        m: Dict[str, Any] = {}
+        if isinstance(field, dict):
+            m.update(field)
+        elif field is not None and value is not None:
+            m[str(field)] = value
+        if mapping:
+            m.update(mapping)
+        added = sum(1 for k in m if k not in bucket)
+        for k, v in m.items():
+            bucket[k] = v.encode("utf-8") if isinstance(v, str) else v
         return added
 
     def hget(self, key: str, field: str) -> Optional[bytes]:

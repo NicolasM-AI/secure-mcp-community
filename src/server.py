@@ -13,6 +13,7 @@ with automatic OAuth2 token acquisition and renewal.
 
 import argparse
 import asyncio
+import copy
 import inspect
 import json
 import logging
@@ -21,7 +22,9 @@ import re
 import ssl
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+import urllib.parse
+import uuid
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -69,6 +72,7 @@ try:
         extract_url_placeholders,
         get_tool_auth_info,
         interpolate_url_placeholders,
+        is_url_ssrf_safe,
         parse_config,
     )
     from observability import EventSeverity, ObservabilityDatabase, ObservabilityManager, SystemEventCategory
@@ -80,6 +84,19 @@ try:
         normalize_tags,
         normalize_tool_errors,
         resolve_tool_execution_error,
+    )
+    from policy import (
+        DEFAULT_SENSITIVE_KEYS,
+        GlobalPolicy,
+        Policy,
+        PolicyBehavior,
+        PolicyDecision,
+        PolicyEvaluationResult,
+        PolicyManager,
+        PolicyStore,
+        PolicyTrigger,
+        ToolPolicy,
+        mask_sensitive_data,
     )
 except ImportError:
     from .agent_onboarding import (
@@ -106,6 +123,7 @@ except ImportError:
         extract_url_placeholders,
         get_tool_auth_info,
         interpolate_url_placeholders,
+        is_url_ssrf_safe,
         parse_config,
     )
     from .observability import EventSeverity, ObservabilityDatabase, ObservabilityManager, SystemEventCategory
@@ -117,6 +135,19 @@ except ImportError:
         normalize_tags,
         normalize_tool_errors,
         resolve_tool_execution_error,
+    )
+    from .policy import (
+        DEFAULT_SENSITIVE_KEYS,
+        GlobalPolicy,
+        Policy,
+        PolicyBehavior,
+        PolicyDecision,
+        PolicyEvaluationResult,
+        PolicyManager,
+        PolicyStore,
+        PolicyTrigger,
+        ToolPolicy,
+        mask_sensitive_data,
     )
 
 try:
@@ -220,6 +251,7 @@ def _build_tool_registry(
     registry_source: Optional[str] = None,
     tools_path: Optional[str] = None,
     registry_options: Optional[Dict[str, Any]] = None,
+    policy_store: Optional[PolicyStore] = None,
 ) -> ToolRegistry:
     """Initializes ToolRegistry from JSON, Redis, MongoDB, Firestore, PostgreSQL, or in-memory."""
     opts: Dict[str, Any] = dict(registry_options or {})
@@ -249,7 +281,7 @@ def _build_tool_registry(
                 source = "json"
                 opts["path"] = existing_default
             else:
-                return ToolRegistry("memory", tools=opts.get("tools", []))
+                return ToolRegistry("memory", tools=opts.get("tools", []), policy_store=policy_store)
 
     if source == "json":
         if "path" not in opts:
@@ -297,7 +329,7 @@ def _build_tool_registry(
 
             opts["conn"] = psycopg2.connect(dsn)
 
-    return ToolRegistry(source, **opts)
+    return ToolRegistry(source, policy_store=policy_store, **opts)
 
 
 REGISTRY_SOURCE_ALIASES = {
@@ -689,6 +721,45 @@ def resolve_oauth_credentials(
     return final_cid, final_csec
 
 
+def _is_trusted_token_host(
+    target_url: str,
+    api_base_url: Optional[str] = None,
+    tool_registry: Optional[Any] = None,
+    allowed_hosts: Optional[Sequence[str]] = None,
+) -> bool:
+    """
+    Checks whether target_url belongs to a trusted destination where managed
+    OAuth2 bearer tokens may be attached. Prevents token leakage to arbitrary
+    external hosts (Problem 6).
+    """
+    try:
+        parsed_target = urllib.parse.urlparse(target_url)
+        target_hostname = (parsed_target.hostname or "").lower()
+        if not target_hostname:
+            return False
+
+        if allowed_hosts:
+            for ah in allowed_hosts:
+                if ah and str(ah).strip().lower() == target_hostname:
+                    return True
+
+        if api_base_url:
+            parsed_base = urllib.parse.urlparse(api_base_url)
+            if (parsed_base.hostname or "").lower() == target_hostname:
+                return True
+
+        if tool_registry and getattr(tool_registry, "tools", None):
+            for t in tool_registry.tools:
+                u = t.get("connection", {}).get("url")
+                if u:
+                    pb = urllib.parse.urlparse(u)
+                    if (pb.hostname or "").lower() == target_hostname:
+                        return True
+    except Exception:
+        return False
+    return False
+
+
 def create_universal_mcp_server(
     client_id: Optional[str] = None,
     client_secret: Optional[str] = None,
@@ -728,6 +799,20 @@ def create_universal_mcp_server(
     observability_enabled: Optional[bool] = None,
     observability_redis_url: Optional[str] = None,
     observability: Optional[ObservabilityManager] = None,
+    policy_manager: Optional[PolicyManager] = None,
+    policy_store: Optional[PolicyStore] = None,
+    policy_behavior: Optional[PolicyBehavior] = None,
+    global_policy: Optional[Union[GlobalPolicy, Dict[str, Any], str]] = None,
+    registry_only: Optional[bool] = None,
+    disable_call_api: Optional[bool] = None,
+    policy_enabled: Optional[bool] = None,
+    observability_api_key: Optional[str] = None,
+    require_observability_auth: Optional[bool] = None,
+    allow_schema_call_override: Optional[bool] = None,
+    trust_tool_args_context: Optional[bool] = None,
+    ssrf_protection: Optional[bool] = None,
+    allow_internal_ips: Optional[bool] = None,
+    ssrf_allowed_hosts: Optional[Union[List[str], Set[str], str]] = None,
     tls_certfile: Optional[str] = None,
     tls_keyfile: Optional[str] = None,
     tls_ca_certs: Optional[str] = None,
@@ -828,6 +913,166 @@ def create_universal_mcp_server(
         registry_options=resolved_registry_options,
     )
 
+    # Policy Framework (Global & Tool Policies, PolicyStore, PolicyBehavior, PolicyManager)
+    resolved_policy_enabled = (
+        policy_enabled
+        if policy_enabled is not None
+        else (
+            True
+            if (
+                global_policy is not None
+                or policy_manager is not None
+                or policy_store is not None
+                or registry_only is not None
+                or disable_call_api is not None
+            )
+            else (
+                _parse_bool(cfg["policy_enabled"])
+                if cfg.get("policy_enabled") is not None
+                else (
+                    _parse_bool(os.getenv("POLICY_ENABLED"))
+                    if os.getenv("POLICY_ENABLED") is not None
+                    else False
+                )
+            )
+        )
+    )
+    resolved_registry_only = (
+        registry_only
+        if registry_only is not None
+        else (
+            _parse_bool(cfg["registry_only"])
+            if cfg.get("registry_only") is not None
+            else (
+                _parse_bool(os.getenv("REGISTRY_ONLY"))
+                if os.getenv("REGISTRY_ONLY") is not None
+                else True
+            )
+        )
+    )
+    resolved_disable_call_api = (
+        disable_call_api
+        if disable_call_api is not None
+        else (
+            _parse_bool(cfg["disable_call_api"])
+            if cfg.get("disable_call_api") is not None
+            else (
+                _parse_bool(os.getenv("DISABLE_CALL_API"))
+                if os.getenv("DISABLE_CALL_API") is not None
+                else False
+            )
+        )
+    )
+    resolved_observability_api_key = (
+        observability_api_key
+        if observability_api_key is not None
+        else (
+            cfg.get("observability_api_key")
+            or os.getenv("OBSERVABILITY_API_KEY")
+            or None
+        )
+    )
+    resolved_require_obs_auth = (
+        require_observability_auth
+        if require_observability_auth is not None
+        else (
+            _parse_bool(cfg["require_observability_auth"])
+            if cfg.get("require_observability_auth") is not None
+            else (
+                _parse_bool(os.getenv("REQUIRE_OBSERVABILITY_AUTH"))
+                if os.getenv("REQUIRE_OBSERVABILITY_AUTH") is not None
+                else False
+            )
+        )
+    )
+
+    if policy_manager is not None:
+        pol_mgr = policy_manager
+        pol_store = pol_mgr.store
+    elif policy_store is not None:
+        pol_store = policy_store
+        pol_mgr = PolicyManager(store=pol_store, behavior=policy_behavior or PolicyBehavior())
+    else:
+        ps_backend = "memory"
+        ps_kwargs: Dict[str, Any] = {}
+        if tool_registry.source == "redis" and "client" in tool_registry.options:
+            ps_backend = "redis"
+            ps_kwargs["redis_client"] = tool_registry.options["client"]
+        elif tool_registry.source == "postgres" and "conn" in tool_registry.options:
+            ps_backend = "postgres"
+            ps_kwargs["postgres_conn"] = tool_registry.options["conn"]
+        elif tool_registry.source == "mongodb" and "collection" in tool_registry.options:
+            ps_backend = "mongodb"
+            ps_kwargs["mongo_collection"] = tool_registry.options["collection"]
+        elif tool_registry.source == "firestore" and "collection" in tool_registry.options:
+            ps_backend = "firestore"
+            ps_kwargs["firestore_collection"] = tool_registry.options["collection"]
+
+        pol_store = PolicyStore(backend=ps_backend, **ps_kwargs)
+        pol_mgr = PolicyManager(store=pol_store, behavior=policy_behavior or PolicyBehavior())
+
+    if global_policy is not None:
+        if isinstance(global_policy, GlobalPolicy):
+            pol_store.set_global_policy(global_policy)
+        elif isinstance(global_policy, dict):
+            pol_store.set_global_policy(GlobalPolicy.from_dict(global_policy))
+        elif isinstance(global_policy, (str, os.PathLike)):
+            gp_str = str(global_policy)
+            if os.path.exists(gp_str):
+                with open(gp_str, "r", encoding="utf-8") as f:
+                    pol_store.set_global_policy(GlobalPolicy.from_dict(json.load(f)))
+            else:
+                pol_store.set_global_policy(GlobalPolicy.from_dict(json.loads(gp_str)))
+    else:
+        curr_gp = pol_store.get_global_policy()
+        curr_gp.enabled = resolved_policy_enabled
+        curr_gp.registry_only = resolved_registry_only
+        curr_gp.disable_call_api = resolved_disable_call_api
+        pol_store.set_global_policy(curr_gp)
+
+    tool_registry.policy_store = pol_store
+    for t_item in tool_registry.tools:
+        t_nm = (t_item.get("identity") or {}).get("name") or t_item.get("name")
+        if t_nm:
+            t_ann = t_item.get("annotations") or {}
+            is_write_tool = (t_item.get("connection", {}).get("method", "GET").upper() != "GET")
+            hitl_hint = bool(t_ann.get("requireHITLHint", False) and is_write_tool)
+            pol_store.ensure_tool_policy(
+                t_nm,
+                default_if_missing=ToolPolicy(
+                    tool_name=t_nm,
+                    is_empty=not hitl_hint,
+                    require_hitl=hitl_hint or None,
+                ),
+            )
+
+    resolved_allow_schema_call_override = (
+        allow_schema_call_override
+        if allow_schema_call_override is not None
+        else (
+            _parse_bool(cfg["allow_schema_call_override"])
+            if cfg.get("allow_schema_call_override") is not None
+            else (
+                _parse_bool(os.getenv("ALLOW_SCHEMA_CALL_OVERRIDE"))
+                if os.getenv("ALLOW_SCHEMA_CALL_OVERRIDE") is not None
+                else False
+            )
+        )
+    )
+    resolved_trust_tool_args_context = (
+        trust_tool_args_context
+        if trust_tool_args_context is not None
+        else (
+            _parse_bool(cfg["trust_tool_args_context"])
+            if cfg.get("trust_tool_args_context") is not None
+            else (
+                _parse_bool(os.getenv("TRUST_TOOL_ARGS_CONTEXT"))
+                if os.getenv("TRUST_TOOL_ARGS_CONTEXT") is not None
+                else False
+            )
+        )
+    )
+
     resolved_schema_control_enabled = (
         schema_control_enabled
         if schema_control_enabled is not None
@@ -843,13 +1088,82 @@ def create_universal_mcp_server(
     )
     if schema_controller is not None:
         sc_controller = schema_controller
+        sc_controller.allow_call_override = resolved_allow_schema_call_override
         sc_controller.register_tools(tool_registry.tools)
     else:
         sc_controller = SchemaController(
             enabled=resolved_schema_control_enabled,
             tools=tool_registry.tools,
+            allow_call_override=resolved_allow_schema_call_override,
         )
-    proxy = ProxyService(schema_controller=sc_controller)
+    resolved_ssrf_protection = (
+        _parse_bool(ssrf_protection)
+        if ssrf_protection is not None
+        else (
+            _parse_bool(cfg["ssrf_protection"])
+            if cfg.get("ssrf_protection") is not None
+            else (
+                _parse_bool(os.getenv("SSRF_PROTECTION"))
+                if os.getenv("SSRF_PROTECTION") is not None
+                else True
+            )
+        )
+    )
+    resolved_allow_internal_ips = (
+        _parse_bool(allow_internal_ips)
+        if allow_internal_ips is not None
+        else (
+            _parse_bool(cfg["allow_internal_ips"])
+            if cfg.get("allow_internal_ips") is not None
+            else (
+                _parse_bool(os.getenv("ALLOW_INTERNAL_IPS"))
+                if os.getenv("ALLOW_INTERNAL_IPS") is not None
+                else False
+            )
+        )
+    )
+    raw_ssrf_allowed_hosts = (
+        ssrf_allowed_hosts
+        if ssrf_allowed_hosts is not None
+        else (
+            cfg.get("ssrf_allowed_hosts")
+            or os.getenv("SSRF_ALLOWED_HOSTS")
+        )
+    )
+    effective_ssrf_allowed_hosts: Set[str] = set()
+    if raw_ssrf_allowed_hosts:
+        if isinstance(raw_ssrf_allowed_hosts, str):
+            for h in raw_ssrf_allowed_hosts.split(","):
+                if h.strip():
+                    effective_ssrf_allowed_hosts.add(h.strip().lower())
+        elif isinstance(raw_ssrf_allowed_hosts, (list, set, tuple)):
+            for h in raw_ssrf_allowed_hosts:
+                if str(h).strip():
+                    effective_ssrf_allowed_hosts.add(str(h).strip().lower())
+
+    if resolved_api_base_url:
+        p_base = urllib.parse.urlsplit(resolved_api_base_url)
+        if p_base.netloc:
+            effective_ssrf_allowed_hosts.add(p_base.netloc.lower())
+        if p_base.hostname and not p_base.port:
+            effective_ssrf_allowed_hosts.add(p_base.hostname.lower())
+
+    for tool_item in getattr(tool_registry, "tools", []):
+        if isinstance(tool_item, dict):
+            c_url = tool_item.get("connection", {}).get("url")
+            if c_url:
+                p_tool = urllib.parse.urlsplit(c_url)
+                if p_tool.netloc:
+                    effective_ssrf_allowed_hosts.add(p_tool.netloc.lower())
+                if p_tool.hostname and not p_tool.port:
+                    effective_ssrf_allowed_hosts.add(p_tool.hostname.lower())
+
+    proxy = ProxyService(
+        schema_controller=sc_controller,
+        ssrf_protection=resolved_ssrf_protection,
+        allow_internal_ips=resolved_allow_internal_ips,
+        ssrf_allowed_hosts=effective_ssrf_allowed_hosts,
+    )
 
     # Gateway configuration manager & request gateway (in-memory or Redis/Valkey cache)
     resolved_gateway_config = (
@@ -866,6 +1180,7 @@ def create_universal_mcp_server(
     )
     if gateway is not None:
         mcp_gateway = gateway
+        mcp_gateway.trust_tool_args_context = resolved_trust_tool_args_context
         gateway_config_manager = mcp_gateway.config_manager
         gateway_config_manager.register_tools(tool_registry.tools)
         if resolved_gateway_config is not None and not isinstance(
@@ -878,6 +1193,7 @@ def create_universal_mcp_server(
         mcp_gateway = MCPGateway(
             config_manager=gateway_config_manager,
             store_url=resolved_cache_url,
+            trust_tool_args_context=resolved_trust_tool_args_context,
         )
     else:
         gateway_config_manager = GatewayConfigManager(
@@ -887,6 +1203,7 @@ def create_universal_mcp_server(
         mcp_gateway = MCPGateway(
             config_manager=gateway_config_manager,
             store_url=resolved_cache_url,
+            trust_tool_args_context=resolved_trust_tool_args_context,
         )
 
     # Frontend third-party authentication facade (optional)
@@ -919,16 +1236,21 @@ def create_universal_mcp_server(
         gw_ctx: Optional[Dict[str, Any]],
         session: Optional[AuthSession],
     ) -> Optional[Dict[str, Any]]:
-        if session is None or fe_auth_config_manager is None:
-            return gw_ctx
-        provider = fe_auth_config_manager.providers.get(session.provider_id)
-        if provider is None or not provider.workflow.propagate_user_to_gateway:
-            return gw_ctx
         merged_ctx = dict(gw_ctx) if isinstance(gw_ctx, dict) else {}
-        if not merged_ctx.get("user_id") and session.user_id:
-            merged_ctx["user_id"] = session.user_id
-        if not merged_ctx.get("session_id") and session.session_id:
-            merged_ctx["session_id"] = session.session_id
+        if session is not None and fe_auth_config_manager is not None:
+            provider = fe_auth_config_manager.providers.get(session.provider_id)
+            if provider is not None and provider.workflow.propagate_user_to_gateway:
+                if session.user_id:
+                    merged_ctx["user_id"] = session.user_id
+                if session.session_id:
+                    merged_ctx["session_id"] = session.session_id
+        if not resolved_trust_tool_args_context:
+            if session is None or not getattr(session, "user_id", None):
+                merged_ctx.pop("user_id", None)
+            if session is None or not getattr(session, "session_id", None):
+                merged_ctx.pop("session_id", None)
+            merged_ctx.pop("ip", None)
+            merged_ctx.pop("client_ip", None)
         return merged_ctx
 
     # Agent Onboarding, Permissioning, PermissionController, and PermissionRequestHandler
@@ -974,17 +1296,20 @@ def create_universal_mcp_server(
             or merged_hdrs.get("x-mcp-agent-token")
         )
         eff_ip = (
-            ag_ctx.get("agent_ip_address")
-            or ag_ctx.get("client_ip")
-            or gw_ctx.get("ip")
-            or gw_ctx.get("client_ip")
-            or (
+            (
                 merged_hdrs["x-forwarded-for"].split(",")[0].strip()
                 if "x-forwarded-for" in merged_hdrs
                 else None
             )
             or merged_hdrs.get("x-real-ip")
         )
+        if not eff_ip and resolved_trust_tool_args_context:
+            eff_ip = (
+                ag_ctx.get("agent_ip_address")
+                or ag_ctx.get("client_ip")
+                or gw_ctx.get("ip")
+                or gw_ctx.get("client_ip")
+            )
         return (
             str(eff_agent_id) if eff_agent_id else None,
             str(eff_agent_token) if eff_agent_token else None,
@@ -1107,6 +1432,11 @@ def create_universal_mcp_server(
     server.gateway_config_manager = gateway_config_manager
     server.gateway = mcp_gateway
     server.gateway_db = mcp_gateway.db
+    server.policy_manager = pol_mgr
+    server.policy_store = pol_store
+    server.policy_behavior = pol_mgr.behavior
+    server.observability_api_key = resolved_observability_api_key
+    server.require_observability_auth = resolved_require_obs_auth
 
     if hasattr(server, "custom_route"):
         import hmac as _hmac
@@ -1142,6 +1472,33 @@ def create_universal_mcp_server(
                 )
             return None
 
+        def _verify_obs_auth(req: Any) -> Optional[Any]:
+            obs_key = resolved_observability_api_key
+            admin_key = onboarding_mgr.policy.resolved_admin_api_key
+            require_auth = resolved_require_obs_auth or bool(obs_key)
+            if not require_auth:
+                return None
+            provided = (
+                req.headers.get("x-observability-api-key")
+                or req.headers.get("x-admin-api-key")
+                or (
+                    req.headers.get("authorization", "")[7:].strip()
+                    if req.headers.get("authorization", "").lower().startswith("bearer ")
+                    else ""
+                )
+            )
+            valid = False
+            if obs_key and _hmac.compare_digest(str(provided), str(obs_key)):
+                valid = True
+            elif admin_key and _hmac.compare_digest(str(provided), str(admin_key)):
+                valid = True
+            if not valid:
+                return JSONResponse(
+                    {"error": "Unauthorized observability request.", "success": False},
+                    status_code=401,
+                )
+            return None
+
         @server.custom_route("/healthz", methods=["GET"], include_in_schema=False)
         async def _healthz(_request: Any) -> Any:
             return JSONResponse({"status": "ok"})
@@ -1159,6 +1516,8 @@ def create_universal_mcp_server(
                     "observability_tls": getattr(obs_mgr.db, "tls_enabled", False),
                     "frontend_auth_enabled": fe_auth_facade is not None,
                     "onboarded_agents": len(onboarding_mgr.list_agents()),
+                    "policy_enabled": pol_store.get_global_policy().enabled,
+                    "registry_only": pol_store.get_global_policy().registry_only,
                 }
             )
 
@@ -1181,6 +1540,9 @@ def create_universal_mcp_server(
             "/observability/tool-calls", methods=["GET"], include_in_schema=False
         )
         async def _obs_tool_calls(request: Any) -> Any:
+            denied_auth = _verify_obs_auth(request)
+            if denied_auth is not None:
+                return denied_auth
             qp = request.query_params
             fk = _parse_obs_query_params(qp)
             items = obs_mgr.db.query_tool_calls(**fk)
@@ -1199,6 +1561,9 @@ def create_universal_mcp_server(
 
         @server.custom_route("/observability/system", methods=["GET"], include_in_schema=False)
         async def _obs_system(request: Any) -> Any:
+            denied_auth = _verify_obs_auth(request)
+            if denied_auth is not None:
+                return denied_auth
             qp = request.query_params
             fk = _parse_obs_query_params(qp)
             fk["category"] = qp.get("category")
@@ -1215,6 +1580,9 @@ def create_universal_mcp_server(
 
         @server.custom_route("/observability/export", methods=["GET"], include_in_schema=False)
         async def _obs_export(request: Any) -> Any:
+            denied_auth = _verify_obs_auth(request)
+            if denied_auth is not None:
+                return denied_auth
             qp = request.query_params
             fk = _parse_obs_query_params(qp)
             tool_calls = obs_mgr.db.query_tool_calls(**fk)
@@ -1237,7 +1605,10 @@ def create_universal_mcp_server(
             return JSONResponse(rendered)
 
         @server.custom_route("/observability/metrics", methods=["GET"], include_in_schema=False)
-        async def _obs_metrics(_request: Any) -> Any:
+        async def _obs_metrics(request: Any) -> Any:
+            denied_auth = _verify_obs_auth(request)
+            if denied_auth is not None:
+                return denied_auth
             rendered = format_observability_payload(
                 "prometheus",
                 tool_calls=obs_mgr.db.query_tool_calls(),
@@ -1248,6 +1619,9 @@ def create_universal_mcp_server(
 
         @server.custom_route("/observability/ping", methods=["POST"], include_in_schema=False)
         async def _obs_ping(request: Any) -> Any:
+            denied_auth = _verify_obs_auth(request)
+            if denied_auth is not None:
+                return denied_auth
             body_json: Dict[str, Any] = {}
             try:
                 body_json = await request.json()
@@ -1559,6 +1933,111 @@ def create_universal_mcp_server(
             except KeyError as exc:
                 return JSONResponse({"error": str(exc), "success": False}, status_code=404)
 
+        @server.custom_route("/policies/global", methods=["GET"], include_in_schema=False)
+        async def _get_global_policy(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            return JSONResponse(pol_store.get_global_policy().to_dict())
+
+        @server.custom_route("/policies/global", methods=["PUT"], include_in_schema=False)
+        async def _set_global_policy(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            try:
+                body_json = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON request body.", "success": False}, status_code=400)
+            gp = GlobalPolicy.from_dict(body_json)
+            pol_store.set_global_policy(gp)
+            return JSONResponse({"success": True, "policy": gp.to_dict()})
+
+        @server.custom_route("/policies/tools", methods=["GET"], include_in_schema=False)
+        async def _list_tool_policies(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            policies = [tp.to_dict() for tp in pol_store.list_tool_policies()]
+            return JSONResponse({"tool_policies": policies, "total": len(policies)})
+
+        @server.custom_route("/policies/tools/{tool_name}", methods=["GET"], include_in_schema=False)
+        async def _get_tool_policy(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            tool_name = request.path_params.get("tool_name", "")
+            tp = pol_store.get_tool_policy(tool_name)
+            if tp is None:
+                return JSONResponse({"error": f"Tool policy for '{tool_name}' not found.", "success": False}, status_code=404)
+            return JSONResponse(tp.to_dict())
+
+        @server.custom_route("/policies/tools/{tool_name}", methods=["PUT"], include_in_schema=False)
+        async def _set_tool_policy(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            tool_name = request.path_params.get("tool_name", "")
+            try:
+                body_json = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON request body.", "success": False}, status_code=400)
+            tp = ToolPolicy.from_dict(body_json, tool_name=tool_name)
+            pol_store.set_tool_policy(tp)
+            return JSONResponse({"success": True, "policy": tp.to_dict()})
+
+        @server.custom_route("/policies/tools/{tool_name}", methods=["DELETE"], include_in_schema=False)
+        async def _delete_tool_policy(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            tool_name = request.path_params.get("tool_name", "")
+            deleted = pol_store.delete_tool_policy(tool_name)
+            return JSONResponse({"success": deleted, "deleted": deleted})
+
+        @server.custom_route("/approvals", methods=["GET"], include_in_schema=False)
+        async def _list_approvals(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            status = request.query_params.get("status")
+            approvals = pol_mgr.list_pending_approvals(status=status)
+            return JSONResponse({"approvals": approvals, "total": len(approvals)})
+
+        @server.custom_route("/approvals/{approval_id}/approve", methods=["POST"], include_in_schema=False)
+        async def _approve_request_route(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            approval_id = request.path_params.get("approval_id", "")
+            approver = None
+            try:
+                body_json = await request.json()
+                approver = body_json.get("approver")
+            except Exception:
+                pass
+            res = pol_mgr.approve_request(approval_id, approver=approver)
+            if not res:
+                return JSONResponse({"error": f"Approval '{approval_id}' not found.", "success": False}, status_code=404)
+            return JSONResponse({"success": True, "approval": res})
+
+        @server.custom_route("/approvals/{approval_id}/reject", methods=["POST"], include_in_schema=False)
+        async def _reject_request_route(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            approval_id = request.path_params.get("approval_id", "")
+            reason = None
+            try:
+                body_json = await request.json()
+                reason = body_json.get("reason")
+            except Exception:
+                pass
+            res = pol_mgr.reject_request(approval_id, reason=reason)
+            if not res:
+                return JSONResponse({"error": f"Approval '{approval_id}' not found.", "success": False}, status_code=404)
+            return JSONResponse({"success": True, "approval": res})
+
         if fe_auth_facade is not None:
 
             @server.custom_route("/auth/providers", methods=["GET"], include_in_schema=False)
@@ -1722,6 +2201,21 @@ def create_universal_mcp_server(
                 indent=2,
                 default=str,
             )
+
+        @server.resource("policies://global")
+        def get_policies_global() -> str:
+            """Current server global policy configuration."""
+            return json.dumps(pol_store.get_global_policy().to_dict(), indent=2)
+
+        @server.resource("policies://tools")
+        def get_policies_tools() -> str:
+            """List of configured tool policies in the policy table."""
+            return json.dumps([tp.to_dict() for tp in pol_store.list_tool_policies()], indent=2)
+
+        @server.resource("policies://approvals")
+        def get_policies_approvals() -> str:
+            """List of pending and historical HITL approvals."""
+            return json.dumps(pol_mgr.list_pending_approvals(), indent=2)
 
         if fe_auth_facade is not None and fe_auth_config_manager is not None:
 
@@ -2348,7 +2842,11 @@ def create_universal_mcp_server(
             headers=headers,
             params=params,
             body=body,
+            user_id=fe_session.user_id if fe_session and fe_session.user_id else None,
+            session_id=fe_session.session_id if fe_session and fe_session.session_id else None,
+            client_ip=aip_pre,
             gateway_context=eff_gateway_context,
+            trust_tool_args_context=resolved_trust_tool_args_context,
         )
 
         aid, atok, aip = _extract_agent_credentials(
@@ -2360,6 +2858,61 @@ def create_universal_mcp_server(
             agent_id=aid,
             gateway_context=eff_gateway_context,
         )
+        if resolved_policy_enabled and pol_mgr is not None:
+            matching_tool = (
+                tool_registry.find_matching_tool(target_url, method)
+                if hasattr(tool_registry, "find_matching_tool")
+                else None
+            )
+            matching_tool_name = matching_tool.get("identity", {}).get("name") if matching_tool else None
+            eff_approval_id = (
+                (headers or {}).get("x-approval-id")
+                or (headers or {}).get("X-Approval-Id")
+                or (gateway_context or {}).get("approval_id")
+            )
+            pol_res = pol_mgr.evaluate_request(
+                tool_name=matching_tool_name,
+                method=method,
+                url=target_url,
+                headers=headers,
+                inputs={"params": params, "body": body} if (params or body) else {},
+                is_inline_config=False,
+                is_file_path=False,
+                is_registered_tool=(matching_tool is not None),
+                authenticated=bool(aid or (fe_session is not None)),
+                agent_id=aid,
+                agent_token=atok,
+                approval_id=eff_approval_id,
+                is_call_api=True,
+            )
+            if not pol_res.allowed:
+                err_out = pol_res.to_error_response()
+                obs_mgr.record_tool_call(
+                    tool_name=matching_tool_name or "call_api",
+                    http_method=method,
+                    http_url=target_url,
+                    http_headers=headers,
+                    ip=gw_request.ip,
+                    agent_id=aid,
+                    organization_id=obs_org,
+                    user_id=gw_request.user_id,
+                    session_id=gw_request.session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=raw_obs_inputs,
+                    output_params=err_out,
+                    status_code=pol_res.status_code,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code=pol_res.reason,
+                    error_message=err_out.get("error") or err_out.get("message"),
+                    own_behaviour={
+                        "decision": f"refused_policy_{pol_res.decision.value}",
+                        "reason": pol_res.reason,
+                    },
+                )
+                return err_out
+
         perm_check = permission_controller.check_request(
             gw_request,
             agent_id=aid,
@@ -2391,12 +2944,56 @@ def create_universal_mcp_server(
             )
             return err_out
 
+        # SSRF Protection Gate
+        if resolved_ssrf_protection and not resolved_allow_internal_ips:
+            safe, ssrf_reason = is_url_ssrf_safe(
+                target_url,
+                allow_internal_ips=resolved_allow_internal_ips,
+                allowed_hosts=effective_ssrf_allowed_hosts,
+            )
+            if not safe:
+                err_out = {
+                    "status_code": 403,
+                    "error": f"SSRF protection blocked request to '{target_url}': {ssrf_reason}",
+                    "error_code": "ssrf_blocked",
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name="call_api",
+                    http_method=method,
+                    http_url=target_url,
+                    http_headers=headers,
+                    ip=gw_request.ip,
+                    agent_id=aid,
+                    organization_id=obs_org,
+                    user_id=gw_request.user_id,
+                    session_id=gw_request.session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=raw_obs_inputs,
+                    output_params=err_out,
+                    status_code=403,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="ssrf_blocked",
+                    error_message=err_out["error"],
+                    own_behaviour={
+                        "decision": "refused_ssrf_blocked",
+                        "reason": ssrf_reason,
+                    },
+                )
+                return err_out
+
+        eff_schema_control = schema_control
+        if not resolved_allow_schema_call_override and schema_control is False:
+            eff_schema_control = None
+
         sc_res = sc_controller.validate_call_api(
             method=method,
             url=target_url,
             params=params,
             body=body,
-            schema_control=schema_control,
+            schema_control=eff_schema_control,
         )
         if not sc_res.valid:
             err_out = sc_res.to_error_response()
@@ -2446,7 +3043,9 @@ def create_universal_mcp_server(
             elif api_key:
                 auth_type = auth_type or "bearer"
             elif auth_type in ("oauth2", "token", "bearer") or (
-                auth_config is None and oauth_configured
+                auth_config is None
+                and oauth_configured
+                and _is_trusted_token_host(target_url, api_base_url, tool_registry)
             ):
                 api_key = await token_manager.get_access_token()
                 auth_type = "bearer"
@@ -2572,9 +3171,17 @@ def create_universal_mcp_server(
         """
         t0 = time.perf_counter()
         call_kwargs = dict(kwargs)
-        explicit_user_id = call_kwargs.pop("user_id", None)
-        explicit_ip = call_kwargs.pop("client_ip", None)
-        explicit_session_id = call_kwargs.pop("session_id", None)
+        if resolved_trust_tool_args_context:
+            explicit_user_id = call_kwargs.pop("user_id", None)
+            explicit_ip = call_kwargs.pop("client_ip", None)
+            explicit_session_id = call_kwargs.pop("session_id", None)
+        else:
+            call_kwargs.pop("user_id", None)
+            call_kwargs.pop("client_ip", None)
+            call_kwargs.pop("session_id", None)
+            explicit_user_id = None
+            explicit_ip = None
+            explicit_session_id = None
         explicit_idem_key = call_kwargs.pop("idempotency_key", None)
         explicit_agent_id = call_kwargs.pop("agent_id", None)
         explicit_agent_token = call_kwargs.pop("agent_token", None)
@@ -2606,6 +3213,61 @@ def create_universal_mcp_server(
             agent_id=explicit_agent_id or aid_pre,
             gateway_context=gateway_context,
         )
+
+        is_inline_cfg = False
+        is_file_cfg = False
+        if isinstance(config, (dict, list)):
+            is_inline_cfg = True
+        elif isinstance(config, str):
+            sc = config.strip()
+            if sc.startswith(("{", "[")):
+                is_inline_cfg = True
+            elif (
+                sc.endswith((".json", ".yaml", ".yml"))
+                or "/" in sc
+                or "\\" in sc
+                or os.path.exists(sc)
+            ):
+                is_file_cfg = True
+
+        if resolved_policy_enabled and pol_mgr is not None:
+            global_pol = pol_mgr.store.get_global_policy()
+            if global_pol.registry_only and (is_inline_cfg or is_file_cfg):
+                err_out = {
+                    "status_code": 400,
+                    "http_code": 400,
+                    "error": (
+                        "Registry-only execution is enforced by server policy. "
+                        "Inline configurations and local file paths are forbidden; "
+                        "supply an authorized tool_name from the database registry."
+                    ),
+                    "error_code": "registry_only_violation",
+                    "data": None,
+                    "result": None,
+                    "headers": {},
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name=tool_name or "call_from_config",
+                    http_method="MCP",
+                    http_url="mcp://tools/call_from_config",
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=dict(inputs or {}),
+                    output_params=err_out,
+                    status_code=400,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="registry_only_violation",
+                    error_message=err_out["error"],
+                    own_behaviour={"decision": "refused_policy_registry_only"},
+                )
+                return err_out
 
         effective_config: Union[Dict[str, Any], str, List[Any]]
         if config is None:
@@ -2759,6 +3421,47 @@ def create_universal_mcp_server(
             encode=True,
         )
 
+        # SSRF Protection Gate
+        if resolved_ssrf_protection and not resolved_allow_internal_ips:
+            safe, ssrf_reason = is_url_ssrf_safe(
+                resolved_http_url,
+                allow_internal_ips=resolved_allow_internal_ips,
+                allowed_hosts=effective_ssrf_allowed_hosts,
+            )
+            if not safe:
+                err_out = {
+                    "status_code": 403,
+                    "http_code": 403,
+                    "error": f"SSRF protection blocked request to '{resolved_http_url}': {ssrf_reason}",
+                    "error_code": "ssrf_blocked",
+                    "data": None,
+                    "result": None,
+                    "headers": {},
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name=resolved_tool_name or "call_from_config",
+                    http_method=method,
+                    http_url=resolved_http_url,
+                    http_headers=tool_headers,
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=merged_inputs,
+                    output_params=err_out,
+                    status_code=403,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="ssrf_blocked",
+                    error_message=err_out["error"],
+                    own_behaviour={"decision": "refused_ssrf_blocked", "reason": ssrf_reason},
+                )
+                return err_out
+
         gw_request = mcp_gateway.capture_request(
             method=method,
             url=resolved_http_url,
@@ -2766,12 +3469,13 @@ def create_universal_mcp_server(
             url_template=url_template,
             headers=tool_headers,
             inputs=merged_inputs,
-            user_id=explicit_user_id,
-            client_ip=explicit_ip,
-            session_id=explicit_session_id,
+            user_id=(fe_session.user_id if fe_session and fe_session.user_id else explicit_user_id),
+            client_ip=(explicit_ip or aip_pre),
+            session_id=(fe_session.session_id if fe_session and fe_session.session_id else explicit_session_id),
             idempotency_key=explicit_idem_key,
             gateway_context=eff_gateway_context,
             tool_def=resolved_tool_def,
+            trust_tool_args_context=resolved_trust_tool_args_context,
         )
 
         aid, atok, aip = _extract_agent_credentials(
@@ -2816,10 +3520,109 @@ def create_universal_mcp_server(
             )
             return err_out
 
+        if resolved_policy_enabled and pol_mgr is not None:
+            eff_approval_id = (
+                call_kwargs.pop("approval_id", None)
+                or tool_headers.get("x-approval-id")
+                or tool_headers.get("X-Approval-Id")
+                or (gateway_context or {}).get("approval_id")
+            )
+            tool_annot = resolved_tool_def.get("annotations") or {}
+            is_write_tool = (method != "GET")
+            has_hitl_hint = bool(tool_annot.get("requireHITLHint", False) and is_write_tool)
+
+            is_registered = (
+                tool_registry.get_tool(resolved_tool_name) is not None
+                if resolved_tool_name and hasattr(tool_registry, "get_tool")
+                else False
+            )
+
+            pol_res = pol_mgr.evaluate_request(
+                tool_name=resolved_tool_name,
+                method=method,
+                url=resolved_http_url,
+                headers=tool_headers,
+                inputs=merged_inputs,
+                is_inline_config=is_inline_cfg,
+                is_file_path=is_file_cfg,
+                is_registered_tool=is_registered,
+                authenticated=bool(eff_agent_id or (fe_session is not None)),
+                agent_id=eff_agent_id,
+                agent_token=explicit_agent_token or atok,
+                approval_id=eff_approval_id,
+                is_call_api=False,
+            )
+
+            # Server-side gate for requireHITLHint (Problem 8)
+            if pol_res.allowed and has_hitl_hint:
+                tool_p = pol_mgr.store.get_tool_policy(resolved_tool_name)
+                if not (tool_p and tool_p.require_hitl is False):
+                    if not (eff_approval_id and pol_mgr.is_approved(eff_approval_id)):
+                        new_appr_id = f"appr_{uuid.uuid4().hex[:16]}"
+                        pol_mgr._pending_approvals[new_appr_id] = {
+                            "approval_id": new_appr_id,
+                            "tool_name": resolved_tool_name,
+                            "method": method,
+                            "url": resolved_http_url,
+                            "inputs": copy.deepcopy(merged_inputs),
+                            "headers": copy.deepcopy(tool_headers),
+                            "agent_id": eff_agent_id,
+                            "created_at": time.time(),
+                            "status": "pending_human_approval",
+                            "reason": "requireHITLHint",
+                        }
+                        pol_res = PolicyEvaluationResult(
+                            decision=PolicyDecision.REQUEST_VALIDATION,
+                            allowed=False,
+                            status_code=202,
+                            reason="human_approval_required",
+                            approval_id=new_appr_id,
+                            details={
+                                "status": "pending_human_approval",
+                                "approval_id": new_appr_id,
+                                "message": (
+                                    f"Execution of write tool '{resolved_tool_name}' requires Human-in-the-Loop "
+                                    f"(requireHITLHint) approval before outbound dispatch. Approval ID: '{new_appr_id}'."
+                                ),
+                            },
+                        )
+
+            if not pol_res.allowed:
+                err_out = pol_res.to_error_response()
+                obs_mgr.record_tool_call(
+                    tool_name=resolved_tool_name or "call_from_config",
+                    http_method=method,
+                    http_url=gw_request.url or url_template,
+                    http_headers=tool_headers,
+                    ip=gw_request.ip,
+                    agent_id=eff_agent_id,
+                    organization_id=obs_org,
+                    user_id=gw_request.user_id,
+                    session_id=gw_request.session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=merged_inputs,
+                    output_params=err_out,
+                    status_code=pol_res.status_code,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code=pol_res.reason,
+                    error_message=err_out.get("error") or err_out.get("message"),
+                    own_behaviour={
+                        "decision": f"refused_policy_{pol_res.decision.value}",
+                        "reason": pol_res.reason,
+                    },
+                )
+                return err_out
+
+        eff_schema_control = schema_control
+        if not resolved_allow_schema_call_override and schema_control is False:
+            eff_schema_control = None
+
         sc_res = sc_controller.validate_call_from_config(
             resolved_tool_def,
             merged_inputs,
-            schema_control=schema_control,
+            schema_control=eff_schema_control,
         )
         if not sc_res.valid:
             err_out = sc_res.to_error_response()
@@ -3189,6 +3992,64 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--registry-only",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enforce registry-only execution where call_from_config only accepts tool_name and refuses inline configs and local file paths (default: true).",
+    )
+    parser.add_argument(
+        "--disable-call-api",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Disable the call_api tool entirely (default: false).",
+    )
+    parser.add_argument(
+        "--policy-enabled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable declarative pre-flight policy evaluation (default: true).",
+    )
+    parser.add_argument(
+        "--observability-api-key",
+        default=None,
+        help="Optional API key required to access /observability/* endpoints (can also be set via OBSERVABILITY_API_KEY).",
+    )
+    parser.add_argument(
+        "--require-observability-auth",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Require API key authentication on /observability/* endpoints (can also be set via REQUIRE_OBSERVABILITY_AUTH).",
+    )
+    parser.add_argument(
+        "--allow-schema-call-override",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow per-call schema_control argument to override or disable server schema validation (default: false).",
+    )
+    parser.add_argument(
+        "--trust-tool-args-context",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Trust user_id, ip, and session_id supplied in tool arguments/gateway_context (default: false; credentials extracted strictly from session/transport).",
+    )
+    parser.add_argument(
+        "--ssrf-protection",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable strict SSRF protection against private, loopback, and metadata IPs (default: true).",
+    )
+    parser.add_argument(
+        "--allow-internal-ips",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Allow outbound requests to private, loopback, and link-local IP addresses (default: false).",
+    )
+    parser.add_argument(
+        "--ssrf-allowed-hosts",
+        default=None,
+        help="Comma-separated list of hostnames or host:port combinations allowed despite SSRF protection.",
+    )
+    parser.add_argument(
         "--rate-limit-cache-url",
         default=None,
         help=(
@@ -3314,6 +4175,41 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         "OBSERVABILITY_REDIS_URL",
         None,
     )
+    args.registry_only = _parse_bool(
+        _resolve(args.registry_only, "registry_only", "REGISTRY_ONLY", True)
+    )
+    args.disable_call_api = _parse_bool(
+        _resolve(args.disable_call_api, "disable_call_api", "DISABLE_CALL_API", False)
+    )
+    args.allow_schema_call_override = _parse_bool(
+        _resolve(args.allow_schema_call_override, "allow_schema_call_override", "ALLOW_SCHEMA_CALL_OVERRIDE", False)
+    )
+    args.trust_tool_args_context = _parse_bool(
+        _resolve(args.trust_tool_args_context, "trust_tool_args_context", "TRUST_TOOL_ARGS_CONTEXT", False)
+    )
+    args.ssrf_protection = _parse_bool(
+        _resolve(args.ssrf_protection, "ssrf_protection", "SSRF_PROTECTION", True)
+    )
+    args.allow_internal_ips = _parse_bool(
+        _resolve(args.allow_internal_ips, "allow_internal_ips", "ALLOW_INTERNAL_IPS", False)
+    )
+    args.ssrf_allowed_hosts = _resolve(
+        args.ssrf_allowed_hosts, "ssrf_allowed_hosts", "SSRF_ALLOWED_HOSTS", None
+    )
+    args.policy_enabled = _parse_bool(
+        _resolve(args.policy_enabled, "policy_enabled", "POLICY_ENABLED", False)
+    )
+    args.observability_api_key = _resolve(
+        args.observability_api_key, "observability_api_key", "OBSERVABILITY_API_KEY", None
+    )
+    args.require_observability_auth = _parse_bool(
+        _resolve(
+            args.require_observability_auth,
+            "require_observability_auth",
+            "REQUIRE_OBSERVABILITY_AUTH",
+            False,
+        )
+    )
     args.rate_limit_cache_url = _resolve(
         args.rate_limit_cache_url,
         "rate_limit_cache_url",
@@ -3413,6 +4309,16 @@ def main() -> None:
         schema_control_enabled=args.schema_control,
         observability_enabled=args.observability,
         observability_redis_url=args.observability_redis_url,
+        registry_only=args.registry_only,
+        disable_call_api=args.disable_call_api,
+        policy_enabled=args.policy_enabled,
+        observability_api_key=args.observability_api_key,
+        require_observability_auth=args.require_observability_auth,
+        allow_schema_call_override=args.allow_schema_call_override,
+        trust_tool_args_context=args.trust_tool_args_context,
+        ssrf_protection=args.ssrf_protection,
+        allow_internal_ips=args.allow_internal_ips,
+        ssrf_allowed_hosts=args.ssrf_allowed_hosts,
         tls_certfile=args.tls_certfile,
         tls_keyfile=args.tls_keyfile,
         tls_ca_certs=args.tls_ca_certs,

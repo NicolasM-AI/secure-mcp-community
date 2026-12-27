@@ -17,8 +17,9 @@ A scalable **Model Context Protocol (MCP)** server that enables AI agents to **d
 - **Observability Module & Multi-Platform Client (`observability.py`, `observability_client.py`)**: Records secret-redacted tool-call telemetry (`timestamp`, `http_request`, `ip`, `agent_id`, `organization_id`, `user_id`, `session_id`, `message_id`, `unique_tool_call_id`, `input_params`, `output_params`, `error_code`, `error_message`, `api_endpoint_message`, `own_behaviour`) and server health/failure telemetry (`memory`, `cpu`, `lead_time`, `throttling`, `rate_limiting`, `cache`, `database_failure`, `ping_issues`) into a **separate Redis/Valkey or in-memory database** (`ObservabilityDatabase`), with `ObservabilityClient` filtering (`session_id`, `user_id`, `org_id`, `tool_call_id`, `agent_id`, `date`, `query`) and exporters for **Kibana**, **Grafana** (`graphana`), **Elasticsearch** (`elastic_search`), **Splunk**, and **Arize Phoenix**.
 - **Multi-Provider Secret Manager (`SecretManager`)**: Unified secret lifecycle management across **Google Cloud Secret Manager** (`gcp`) and **HashiCorp Vault** (`vault` — KV v2 & KV v1 engines, Token / AppRole / Kubernetes auth, namespaces, versioned reads, and metadata labels).
 - **Flexible Configuration (`--server-config` / CLI / Env)**: Supply all server, OAuth2, and registry settings via CLI flags, a single `server_config.json` file, or environment variables—with predictable layered precedence.
-- **Python SDK & CLI Client (`SecureMCPClient`)**: Call any exposed `server.py` function programmatically (async or sync) or from the terminal over `streamable-http`, `sse`, or `stdio`.
-- **OpenAPI / Swagger Transformer (`OpenApiTransformer`)**: Convert OpenAPI 3.x and Swagger 2.0 specs (YAML or JSON) into declarative tool configuration files ready for `ToolRegistry`.
+- **Python SDK & CLI Client (`SecureMCPClient`)**: Companion client SDK and terminal CLI (`secure-mcp-client`) to call any exposed `server.py` function over `streamable-http`, `sse`, or `stdio`.
+- **Policy Engine & Server-Side HITL (`policy.py` — `GlobalPolicy`, `ToolPolicy`, `PolicyManager`)**: Hierarchical policy framework evaluated before `call_api` and `call_from_config`, enforcing authentication, registry-only tool calling (blocking arbitrary external endpoints and inline configs), global `call_api` disabling, dynamic triggers, and server-side Human-in-the-Loop (`approval_required` / `approve_tool_call`) gating for sensitive/write operations.
+- **Strict SSRF Protection (`generic_proxy.py`)**: Built-in Server-Side Request Forgery prevention blocking private subnets (RFC 1918), loopback (`127.0.0.0/8`, `::1`), link-local / cloud metadata (`169.254.169.254`), 0.0.0.0, reserved IP blocks, and redirect attacks, with opt-in `--allow-internal-ips` and host allowlisting.
 - **Traffic Gateway & Config Manager (`GatewayConfigManager`, `MCPGateway`)**: Per-endpoint and per-tool **throttling**, **rate limiting**, and **idempotency** powered by `throttled-py` and an in-memory database (`InMemoryGatewayDatabase`), across 5 scopes (`endpoint`, `endpoint*user_id`, `endpoint*ip`, `endpoint*session_level`, and `endpoint*user_id*input_param` for write/action queries) with configurable `429` rejection or `wait_and_retry` queueing.
 
 ---
@@ -26,34 +27,48 @@ A scalable **Model Context Protocol (MCP)** server that enables AI agents to **d
 ## Project Structure
 
 ```text
-secure-mcp/
-├── server.py                  # FastMCP server factory, MCP tools, and CLI entrypoint
-├── gateway_config_manager.py  # Endpoint/tool throttling, rate_limiting & idempotency config manager
-├── gateway.py                 # Request-capturing MCPGateway & InMemoryGatewayDatabase (throttled-py)
-├── mcp_client.py              # Async/sync Python SDK (SecureMCPClient) and CLI client
-├── generic_proxy.py           # Async HTTP/2 ProxyService and config-driven request executor
-├── tool_registry.py           # Multi-backend ToolRegistry (JSON, Redis, Mongo, Firestore, Postgres)
-├── backend_auth.py            # Server-side OAuth2TokenManager / BackendAuthManager with 401 auto-renewal
-├── frontend_auth.py           # Facade to third-party auth providers (OAuth2, ID+password, token verify)
-├── frontend_auth_config.py    # JSON config manager, workflow definitions, ID types & password policy
-├── frontend_auth_config.json  # Reference JSON configuration for third-party frontend authentication
-├── agent_onboarding.py        # AgentIdentity, AgentOnboardingPolicy, and AgentOnboarding MCP access validator
-├── agent_permissioning.py     # AgentPermissioning, PermissionController, and PermissionRequestHandler
-├── schema_controller.py       # Input SchemaController for call_api and call_from_config
-├── observability.py           # ObservabilityDatabase (separate Redis/memory) & ObservabilityManager
-├── observability_client.py    # ObservabilityClient & exporters (Kibana, Grafana, Elasticsearch, Splunk, Phoenix)
-├── secret_manager.py          # Unified GCP Secret Manager & HashiCorp Vault client
-├── openapi_transformer.py     # OpenAPI 3.x / Swagger 2.0 -> tool JSON transformer
+secure-mcp-community/
+├── src/
+│   ├── server.py                  # FastMCP server factory (create_universal_mcp_server), MCP tools & CLI
+│   ├── generic_proxy.py           # Async HTTP/2 ProxyService, URL placeholder interpolation, SSRF protection
+│   ├── query_param_handler.py     # UrlQueryParameterHandler separating query-string vs JSON body params across all HTTP methods
+│   ├── tool_registry.py           # Multi-backend ToolRegistry (JSON file/dir, Redis, MongoDB, Firestore, Postgres/pgvector, memory)
+│   ├── tool_registry_client.py    # CLI and client to upload, validate, and inspect tools in any supported backend
+│   ├── backend_auth.py            # Task-safe OAuth2TokenManager / BackendAuthManager with caching & 401 auto-renewal
+│   ├── frontend_auth.py           # Third-party IdP authentication facade (OAuth2, PKCE, ID+password, MFA, introspection)
+│   ├── frontend_auth_config.py    # Config parser, workflow definitions, validated_id_types & password_policy
+│   ├── agent_onboarding.py        # AgentIdentity, AgentOnboardingPolicy & POST /agents/onboard validator
+│   ├── agent_permissioning.py     # AgentPermissioning, PermissionController & PermissionRequestHandler
+│   ├── policy.py                  # Policy framework (Policy, GlobalPolicy, ToolPolicy, PolicyBehavior, PolicyStore, PolicyManager, HITL approvals)
+│   ├── schema_controller.py       # Declarative input validator (types, ranges, regex, IBAN MOD-97, email, phone, edit distance)
+│   ├── gateway_config_manager.py  # Throttling, rate-limiting & idempotency policy parser and scope merger
+│   ├── gateway.py                 # MCPGateway & InMemoryGatewayDatabase / Redis-Valkey rate-limit execution
+│   ├── observability.py           # Isolated ObservabilityDatabase (separate Redis/Valkey or memory) & ObservabilityManager
+│   ├── observability_client.py    # ObservabilityClient & exporters (Kibana, Grafana, Elasticsearch, Splunk, Arize Phoenix)
+│   ├── search_tools.py            # BM25 & keyword search engine across tools metadata
+│   ├── secret_manager.py          # Unified Google Cloud Secret Manager (gcp) & HashiCorp Vault (KV v1/v2) client
+│   └── tls_utils.py               # Shared TLS 1.2+, custom CA bundle, mTLS & datastore URL TLS helpers
 ├── tests/
-│   ├── test_agent_onboarding.py  # Unit & MCP integration tests for agent onboarding and permissioning
-│   ├── test_auth.py              # Unit & MCP integration tests for backend_auth and frontend_auth
-│   ├── test_gateway.py           # Unit & MCP integration tests for GatewayConfigManager and MCPGateway
-│   ├── test_observability.py     # Unit & HTTP integration tests for observability & multi-platform exporters
-│   ├── test_schema_controller.py # Unit & MCP integration tests for SchemaController
-│   └── test_server.py            # End-to-end MCP test suite (Streamable HTTP, stdio, OAuth2, Gateway)
-├── Dockerfile                 # Container image definition using Python + uv
-├── pyproject.toml             # Project metadata and dependencies
-└── requirements.txt           # Locked Python dependencies
+│   ├── test_agent_onboarding.py   # Unit & MCP integration tests for agent onboarding and permissioning
+│   ├── test_auth.py               # Unit & MCP integration tests for backend_auth and frontend_auth
+│   ├── test_gateway.py            # Unit & MCP integration tests for GatewayConfigManager and MCPGateway
+│   ├── test_observability.py      # Telemetry redaction, isolated DB & observability HTTP endpoint tests
+│   ├── test_policy.py             # Policy hierarchy, store, overrides, HITL approvals & registry-only tests
+│   ├── test_schema_controller.py  # Declarative input schema validation tests
+│   ├── test_server.py             # End-to-end Streamable HTTP & stdio MCP server test suite
+│   ├── test_ssrf_protection.py    # SSRF protection, loopback/private/metadata blocking & redirect guard tests
+│   ├── test_tls_and_helm_chart.py # TLS 1.2+, mTLS, CA bundle & zero-cleartext deployment tests
+│   ├── test_tool_registry_client.py # ToolRegistry normalization & multi-backend client tests
+│   └── test_url_placeholders.py   # URL placeholder mapping, RFC 3986 encoding & null-rejection tests
+├── docs/
+│   ├── documentation.md           # End-to-end operations, secret setup, deployment & agent lifecycle guide
+│   └── format.md                  # Exhaustive syntax & schema reference for all JSON/YAML config files
+├── Dockerfile                     # Container build definition (Python 3.13 + uv)
+├── pyproject.toml                 # Project metadata & dependencies
+├── requirements.txt               # Pinned dependencies
+├── AGENTS.md                      # AI Coding Agent Guide for secure-mcp-community
+├── CONTRIBUTING.md                # Community contribution guidelines & Contributor Agreement
+└── LICENSE                        # GNU Affero General Public License v3.0 (AGPL-3.0)
 ```
 
 ---
@@ -80,7 +95,7 @@ python3 -m venv .venv
 ### 1. Run the MCP Server (stdio)
 
 ```bash
-uv run server.py \
+PYTHONPATH=src uv run python src/server.py \
   --tools-path ./tools.json \
   --api-base-url https://api.example.com \
   --token-url https://api.example.com/oauth2/token \
@@ -91,13 +106,13 @@ uv run server.py \
 For local testing without live OAuth2 credentials, enable `--mock-mode` (note that `--tools-path` accepts either a single JSON file or a directory of JSON tool definitions such as `../test_tool_library`):
 
 ```bash
-python3 server.py --tools-path ../test_tool_library --mock-mode
+PYTHONPATH=src .venv/bin/python src/server.py --tools-path ../test_tool_library --mock-mode
 ```
 
 ### 2. Run over SSE or Streamable HTTP
 
 ```bash
-python3 server.py \
+PYTHONPATH=src .venv/bin/python src/server.py \
   --transport streamable-http \
   --host 127.0.0.1 \
   --port 8000 \
@@ -129,7 +144,7 @@ Alternatively, pass all server options through a single JSON file via `--server-
 ```
 
 ```bash
-python3 server.py --server-config ./server_config.json
+PYTHONPATH=src .venv/bin/python src/server.py --server-config ./server_config.json
 ```
 
 ### 4. Connect from an MCP Client
@@ -143,13 +158,15 @@ Add to your MCP client configuration (e.g., `mcp_config.json` or `claude_desktop
       "command": "uv",
       "args": [
         "--directory",
-        "/path/to/secure-mcp",
+        "/path/to/secure-mcp-community",
         "run",
-        "server.py",
+        "python",
+        "src/server.py",
         "--tools-path",
         "/path/to/tools.json"
       ],
       "env": {
+        "PYTHONPATH": "src",
         "CLIENT_ID": "your-oauth-client-id",
         "CLIENT_SECRET": "your-oauth-client-secret",
         "TOKEN_URL": "https://api.example.com/oauth2/token",
@@ -170,12 +187,16 @@ Or simplify your client config using `--server-config`:
       "command": "uv",
       "args": [
         "--directory",
-        "/path/to/secure-mcp",
+        "/path/to/secure-mcp-community",
         "run",
-        "server.py",
+        "python",
+        "src/server.py",
         "--server-config",
         "/path/to/server_config.json"
-      ]
+      ],
+      "env": {
+        "PYTHONPATH": "src"
+      }
     }
   }
 }
@@ -298,7 +319,7 @@ Instead of passing `client_id` and `client_secret` directly in configuration or 
 
 ```bash
 export MY_VAULT_ACCESS_KEY="hvs.your-runtime-vault-token"
-python3 server.py --server-config ./server_config.json
+PYTHONPATH=src .venv/bin/python src/server.py --server-config ./server_config.json
 ```
 
 ### Backend-Specific Environment Variables
@@ -377,28 +398,29 @@ upload_tools("postgre", "./tools", postgres_dsn="postgresql://mcp@pg.internal:54
 Or via the CLI:
 
 ```bash
-python3 tool_registry_client.py --backend postgre upload ./tools --extra-tags "banking,v1" --standard-http-errors
-python3 tool_registry_client.py --backend redis list
-python3 tool_registry_client.py --backend mongo get get_client
+PYTHONPATH=src python3 src/tool_registry_client.py --backend postgre upload ./tools --extra-tags "banking,v1" --standard-http-errors
+PYTHONPATH=src python3 src/tool_registry_client.py --backend redis list
+PYTHONPATH=src python3 src/tool_registry_client.py --backend mongo get get_client
 ```
 
-### Generating Tool Configs from OpenAPI / Swagger
+### Policy Framework, Server-Side HITL & SSRF Protection (`policy.py`, `generic_proxy.py`)
 
-Use `OpenApiTransformer` in `openapi_transformer.py` to generate tool JSON files directly from an OpenAPI 3.x or Swagger 2.0 specification:
+Secure MCP implements a robust policy layer (`src/policy.py`) evaluated before any tool execution:
 
-```python
-from openapi_transformer import OpenApiTransformer
-
-transformer = OpenApiTransformer(
-    spec="openapi.yaml",
-    base_url="https://api.example.com/v1",
-    default_auth_mechanism="token",
-    default_auth_id="main_oauth",
-)
-
-# Save grouped JSON files (e.g., ./tools/identities.json)
-transformer.save_to_directory(output_dir="./tools", file_naming="group")
-```
+- **Policy Hierarchy (`GlobalPolicy` & `ToolPolicy`)**:
+  - `GlobalPolicy`: Organization-wide defaults (enforcing authentication, disabling unregistered tool calls, restricting `call_api`, setting baseline rate limits).
+  - `ToolPolicy`: Granular per-tool overrides automatically populated in the datastore (`tool_policy` table/collection) when a tool is registered.
+  - `PolicyBehavior`: Defines merge rules and locks non-overridable security invariants (e.g., if `GlobalPolicy` forbids unauthenticated calls, a `ToolPolicy` cannot bypass authentication).
+- **Server-Side Human-in-the-Loop (HITL)**:
+  - Tools carrying `requireHITLHint: true` or write/destructive operations pause execution and return an approval request payload (`{"status": "approval_required", "approval_id": "appr_...", "message": "..."}`).
+  - Execution resumes only after an authorized human reviews and approves the request via `POST /approvals/approve` or the `approve_tool_call` endpoint.
+- **Registry-Only Enforcement**:
+  - Disallows arbitrary, untracked HTTP requests. When enabled (`registry_only: true`), `call_api` is disabled or restricted exclusively to tools registered in the database, and `call_from_config` rejects inline ad-hoc configurations or local file references.
+- **Strict SSRF Protection**:
+  - `ProxyService` (`src/generic_proxy.py`) blocks attempts to reach private networks (RFC 1918 `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`, `::1`), link-local / cloud metadata (`169.254.169.254`), and verifies target addresses on HTTP redirects.
+  - Internal networks can be explicitly allowed when required via `--allow-internal-ips` (or `ALLOW_INTERNAL_IPS=true`).
+- **Authenticated Observability**:
+  - Protects telemetry endpoints (`/observability/*`) with mandatory authentication (`--observability-auth`), requiring valid agent or admin bearer credentials.
 
 ---
 
@@ -561,13 +583,16 @@ mcp_server.run(transport="streamable-http")
 
 ---
 
-## MCP Client SDK & CLI (`mcp_client.py`)
+## MCP Client SDK & CLI (Companion Package: `secure-mcp-client`)
 
-`mcp_client.py` provides both a Python client library (`SecureMCPClient`) and a command-line interface to invoke every function exposed on `server.py` (`ping`, `list_mcp_tools`, `list_tools`, `filter_tools`, `search_tools`, `call_api`, `call_from_config`, and generic `call_tool`) over **Streamable HTTP**, **SSE**, or **stdio**.
+To connect to and interact with Secure MCP from application code or terminal sessions, use the companion SDK and CLI (`secure-mcp-client`, or standard MCP clients such as `fastmcp.Client`).
+
+`mcp_client.py` (in `secure-mcp-client`) provides both a Python client library (`SecureMCPClient`) and a command-line interface to invoke every function exposed on `src/server.py` (`ping`, `list_mcp_tools`, `list_tools`, `filter_tools`, `search_tools`, `call_api`, `call_from_config`, and generic `call_tool`) over **Streamable HTTP**, **SSE**, or **stdio**.
 
 ### Python SDK (Async & Sync)
 
 ```python
+# From secure-mcp-client package (or ../secure-mcp-client)
 from mcp_client import SecureMCPClient
 
 # 1. Persistent async session over Streamable HTTP (or SSE if URL ends with /sse)
@@ -597,19 +622,19 @@ print(stdio_client.list_tools_sync(limit=5))
 JSON arguments (`--headers`, `--params`, `--body`, `--inputs`, `--auth-config`, `--args`) accept either inline JSON strings or `@path/to/file.json`:
 
 ```bash
-# Connect to a running Streamable HTTP MCP server
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp ping
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp mcp-tools
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp list-tools --limit 5
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp filter-tools --annotations '{"readOnlyHint": true}' --params identityId
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp search-tools "accounting"
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp call-api GET /v1/identities --params '{"limit": 5}'
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp call-from-config -t get_identity -i '{"identityId": "123"}'
-python3 mcp_client.py --url http://127.0.0.1:8000/mcp call search_tools --args '{"query": "onboarding"}'
+# Connect to a running Streamable HTTP MCP server using the companion CLI
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp ping
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp mcp-tools
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp list-tools --limit 5
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp filter-tools --annotations '{"readOnlyHint": true}' --params identityId
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp search-tools "accounting"
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp call-api GET /v1/identities --params '{"limit": 5}'
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp call-from-config -t get_identity -i '{"identityId": "123"}'
+python3 ../secure-mcp-client/mcp_client.py --url http://127.0.0.1:8000/mcp call search_tools --args '{"query": "onboarding"}'
 
 # Or spawn server.py automatically over stdio using --server-config or --tools-path
-python3 mcp_client.py --server-config ./server_config.json list-tools
-python3 mcp_client.py --tools-path ../test_tool_library --mock-mode filter-tools --annotations '{"readOnlyHint": false}'
+python3 ../secure-mcp-client/mcp_client.py --server-config ./server_config.json list-tools
+python3 ../secure-mcp-client/mcp_client.py --tools-path ../test_tool_library --mock-mode filter-tools --annotations '{"readOnlyHint": false}'
 ```
 
 ---
@@ -672,22 +697,32 @@ token = get_secret("api_token", version_id="1", provider="vault")
 
 ## Testing
 
-`test_server.py` provides an end-to-end `unittest` suite covering both **Streamable HTTP** and **stdio** MCP transports using tool definitions from `../test_tool_library` (or a custom `TOOLS_PATH`) and a local mock OAuth2 + REST upstream server:
+The test suite in `tests/` provides exhaustive unit, integration, and end-to-end tests across all subsystems:
 
-- **Tool Discovery & Safety**: Verifies `list_tools` pagination, secret redaction (`api_key` / `api_secret` never exposed), automatic MCP annotations (`readOnlyHint`, `writeOnlyHint`, `requireHITLHint`), `filter_tools`, and `search_tools`.
-- **Proxy Execution**: Verifies `call_api` (`bearer` and `custom` `X-API-Key`/`X-API-Secret` headers) and `call_from_config` (`{param}` and `{{param}}` path interpolation, missing path parameter validation, and parameter key mapping).
-- **OAuth2 Token Lifecycle**: Verifies `client_credentials` token acquisition, in-memory token reuse, and automatic token invalidation + retry on `HTTP 401 Unauthorized`.
-- **JSON `server_config` & CLI Precedence**: Verifies loading all server options via `--server-config` / `-f`, overriding individual settings via CLI flags (`--port`, `--no-mock-mode`), and programmatic `create_universal_mcp_server(server_config=...)`.
-- **HashiCorp Vault Secret Manager**: Verifies Vault KV v2 & KV v1 secret lifecycle, versioned reads and version destruction, structured `secret_key` extraction, `custom_metadata` label updates, `X-Vault-Namespace` headers, and AppRole authentication.
-- **Server Credential Resolution via Vault & Google Secret Manager**: Verifies `server.py` fetching OAuth2 `client_id` and `client_secret` from Vault (via an environment-variable key while rejecting clear-text keys) and from Google Secret Manager.
-- **MCP Client SDK & CLI (`mcp_client.py`)**: Verifies `SecureMCPClient` methods and CLI subcommands against the live MCP server.
+- `test_server.py`: End-to-end Streamable HTTP & stdio MCP server tests, tool discovery, secret redaction, annotations, and proxy execution.
+- `test_policy.py`: Policy framework, `GlobalPolicy` & `ToolPolicy` hierarchy, overrides, registry-only enforcement, and server-side HITL approval gating.
+- `test_ssrf_protection.py`: Strict SSRF protection, RFC 1918 private IP blocking, loopback, cloud metadata (`169.254.169.254`), and redirect guards.
+- `test_agent_onboarding.py`: Agent identity onboarding, token validation, and permission controller enforcement.
+- `test_auth.py`: Backend OAuth2 token lifecycle, 401 renewal, and frontend third-party authentication facade.
+- `test_gateway.py`: Gateway scopes, rate limiting, token buckets, and idempotency cache.
+- `test_schema_controller.py`: Declarative input validation (types, ranges, regex, email, IBAN, phone).
+- `test_observability.py`: Secret-redacted telemetry, isolated datastore, and multi-platform exporters.
+- `test_tls_and_helm_chart.py`: TLS 1.2+, mTLS, CA bundles, and deployment validation.
+- `test_tool_registry_client.py`: Multi-backend tool normalization and uploads.
+- `test_url_placeholders.py`: URL path parameter extraction and RFC 3986 encoding.
 
-### Run Tests Standalone
+### Running Tests
 
-When `MCP_SERVER_URL` is not set, `test_server.py` automatically launches and tears down an isolated MCP server subprocess on an ephemeral local port:
+Execute tests from the repository root (always setting `PYTHONPATH=src`):
 
 ```bash
-python3 test_server.py
+# Run the complete test suite
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
+
+# Run targeted test suites
+PYTHONPATH=src .venv/bin/python -m unittest tests/test_server.py -v
+PYTHONPATH=src .venv/bin/python -m unittest tests/test_policy.py -v
+PYTHONPATH=src .venv/bin/python -m unittest tests/test_ssrf_protection.py -v
 ```
 
 ### Run Tests Against a Live Server
@@ -696,7 +731,7 @@ Launch the server first, then run the test suite against it:
 
 ```bash
 # Terminal 1: start the MCP server
-python3 server.py \
+PYTHONPATH=src .venv/bin/python src/server.py \
   --transport streamable-http \
   --host 127.0.0.1 \
   --port 8000 \
@@ -704,7 +739,7 @@ python3 server.py \
   --mock-mode
 
 # Terminal 2: run tests against the live server
-MCP_SERVER_URL="http://127.0.0.1:8000/mcp" TOOLS_PATH="../test_tool_library" python3 tests/test_server.py
+MCP_SERVER_URL="http://127.0.0.1:8000/mcp" TOOLS_PATH="../test_tool_library" PYTHONPATH=src .venv/bin/python -m unittest tests/test_server.py -v
 ```
 
 ---

@@ -11,6 +11,7 @@ This guide documents the complete operational lifecycle for **Secure MCP**:
 7. [Onboarding a First Agent & Defining Agent Permissions](#7-onboarding-a-first-agent--defining-agent-permissions)
 8. [Calling the MCP Server as an Authenticated Agent](#8-calling-the-mcp-server-as-an-authenticated-agent)
 9. [Querying & Exporting Observability](#9-querying--exporting-observability)
+10. [Policy Framework, Server-Side HITL & SSRF Protection](#10-policy-framework-server-side-hitl--ssrf-protection)
 
 ---
 
@@ -21,19 +22,19 @@ AI Agent (SecureMCPClient / MCP SDK)
    │  HTTPS / TLS 1.2+ (Frontend Auth Token + X-Agent-Id / X-Agent-Token)
    ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
-│                         Secure MCP Server (server.py)                     │
+│                         Secure MCP Server (src/server.py)                 │
 │  ┌────────────────────┐  ┌───────────────────────┐  ┌──────────────────┐  │
-│  │ FrontendAuthFacade │─▶│ PermissionController  │─▶│ SchemaController │  │
-│  └────────────────────┘  └───────────────────────┘  └──────────────────┘  │
+│  │ FrontendAuthFacade │─▶│ PermissionController  │─▶│  PolicyManager   │  │
+│  └────────────────────┘  └───────────────────────┘  └────────┬─────────┘  │
 │                                                              │            │
 │  ┌────────────────────┐  ┌───────────────────────┐           ▼            │
-│  │ ObservabilityMgr   │◀─│      MCPGateway       │◀──────────┘            │
-│  │ (Separate Redis)   │  │ (Throttle/Rate/Idemp) │                        │
-│  └────────────────────┘  └───────────┬───────────┘                        │
+│  │ ObservabilityMgr   │◀─│      MCPGateway       │◀─┌──────────────────┐  │
+│  │ (Separate Redis)   │  │ (Throttle/Rate/Idemp) │  │ SchemaController │  │
+│  └────────────────────┘  └───────────┬───────────┘  └──────────────────┘  │
 │                                      ▼                                    │
 │                          ┌───────────────────────┐                        │
 │                          │  ProxyService + Auth  │                        │
-│                          │ (Vault / GCP Secrets) │                        │
+│                          │ (Vault / GCP / SSRF)  │                        │
 │                          └───────────┬───────────┘                        │
 └──────────────────────────────────────┼────────────────────────────────────┘
                                        ▼
@@ -425,24 +426,24 @@ Use `tool_registry_client.py` via CLI or Python to upload `./tools` into **Postg
 
 ```bash
 # Upload to PostgreSQL (uses POSTGRES_DSN env var; auto-creates `tools` JSONB table)
-.venv/bin/python tool_registry_client.py --backend postgre upload ./tools \
+PYTHONPATH=src .venv/bin/python src/tool_registry_client.py --backend postgre upload ./tools \
   --extra-tags "prod,v1" \
   --standard-http-errors \
   --replace
 
 # Upload to Redis (uses REDIS_URL env var; stores per-tool hash in `tools`)
-.venv/bin/python tool_registry_client.py --backend redis upload ./tools --replace
+PYTHONPATH=src .venv/bin/python src/tool_registry_client.py --backend redis upload ./tools --replace
 
 # Upload to MongoDB (uses MONGO_URI & MONGO_DB env vars)
-.venv/bin/python tool_registry_client.py --backend mongo upload ./tools --replace
+PYTHONPATH=src .venv/bin/python src/tool_registry_client.py --backend mongo upload ./tools --replace
 
 # Upload to Google Cloud Firestore (uses ADC + GOOGLE_CLOUD_PROJECT)
-.venv/bin/python tool_registry_client.py --backend firestore \
+PYTHONPATH=src .venv/bin/python src/tool_registry_client.py --backend firestore \
   --project-id "${PROJECT_ID}" \
   upload ./tools --replace
 
 # Verify uploaded tools
-.venv/bin/python tool_registry_client.py --backend postgre list
+PYTHONPATH=src .venv/bin/python src/tool_registry_client.py --backend postgre list
 ```
 
 #### Python SDK Upload (Including Optional `pgvector` Embeddings)
@@ -642,7 +643,7 @@ export FRONTEND_OAUTH_CLIENT_ID="..."
 export FRONTEND_OAUTH_CLIENT_SECRET="..."
 export AGENT_ADMIN_API_KEY="$(openssl rand -hex 32)"
 
-.venv/bin/python server.py \
+PYTHONPATH=src .venv/bin/python src/server.py \
   --server-config ./server_config.json \
   --registry-source postgres \
   --gateway-config ./gateway_config.json \
@@ -1159,9 +1160,65 @@ obs.push_to_sync(
 Or query observability from the CLI:
 
 ```bash
-.venv/bin/python observability_client.py \
+PYTHONPATH=src .venv/bin/python src/observability_client.py \
   --url "https://127.0.0.1:8000" \
   --ca-cert ./certs/ca.crt \
   --agent-id "${MCP_AGENT_ID}" \
   --format json
 ```
+
+---
+
+## 10. Policy Framework, Server-Side HITL & SSRF Protection
+
+Secure MCP incorporates a declarative policy engine (`src/policy.py`) and network security controls (`src/generic_proxy.py`) to govern tool execution before requests reach upstream APIs.
+
+### 10.1 GlobalPolicy and ToolPolicy Lifecycle
+
+Policies determine whether tool calls require authentication, whether unregistered endpoints are rejected, whether write operations require human approval, and how telemetry data is redacted:
+
+- **`GlobalPolicy`**: Loaded at startup or retrieved from the `global_policy` collection/table. Sets server-wide defaults:
+  - `require_authentication: true` (default): Reject unauthenticated tool calls.
+  - `registry_only: true` (default): Disallow calling endpoints not defined in the tool registry (blocks raw `call_api` to arbitrary hosts and arbitrary inline configurations in `call_from_config`).
+  - `call_api_disabled`: When `true`, completely disables the generic `call_api` tool.
+  - `server_side_hitl: true`: Enforces server-side approval gates for tools marked with `requireHITLHint: true` or write/destructive operations.
+- **`ToolPolicy`**: Per-tool policies stored in the `tool_policy` table/collection. When a tool is uploaded or registered, an associated policy record is automatically initialized.
+- **`PolicyBehavior`**: Governs whether a tool policy can override global defaults:
+  - `allow_tool_override`: Global switch for tool overrides.
+  - `locked_fields`: Critical security fields (e.g., `require_authentication`, `registry_only`) that cannot be relaxed by individual tool policies if locked by `GlobalPolicy`.
+
+### 10.2 Server-Side Human-in-the-Loop (HITL) Gate
+
+When an agent invokes a tool that requires human approval (`requireHITLHint: true` or write operation under HITL policy):
+
+1. The server pauses execution and responds with:
+   ```json
+   {
+     "status": "approval_required",
+     "approval_id": "appr_9a8b7c6d5e4f3a2b",
+     "tool_name": "create_transfer",
+     "message": "Tool execution requires human approval before proceeding."
+   }
+   ```
+2. The approval request is tracked in `PolicyManager`.
+3. An authorized human operator reviews the pending request and approves it via the API:
+   ```bash
+   curl -X POST http://127.0.0.1:8000/approvals/approve \
+     -H "Authorization: Bearer ${ADMIN_OR_REVIEWER_TOKEN}" \
+     -H "Content-Type: application/json" \
+     -d '{"approval_id": "appr_9a8b7c6d5e4f3a2b"}'
+   ```
+4. Once approved, repeating the call with the valid `approval_id` executes the tool.
+
+### 10.3 Strict SSRF Protection
+
+`ProxyService` (`src/generic_proxy.py`) enforces strict validation against Server-Side Request Forgery before dispatching outbound HTTP requests:
+
+- **Blocked targets by default**:
+  - Private IP subnets (RFC 1918: `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`)
+  - Loopback addresses (`127.0.0.0/8`, `::1`)
+  - Cloud metadata endpoints (AWS, GCP, Azure: `169.254.169.254`)
+  - Current network broadcast / link-local (`0.0.0.0/8`, `100.64.0.0/10`, `198.18.0.0/15`, IPv6 equivalents)
+  - Forbidden DNS suffixes (`.internal`, `.local`, `.localhost`)
+- **HTTP Redirect Validation**: Redirect targets (`301`, `302`, `307`, `308`) are dynamically validated before following, preventing open redirect SSRF attacks.
+- **Configurable Opt-In**: In development or container-internal environments where local networking is required, pass `--allow-internal-ips` (or set `ALLOW_INTERNAL_IPS=true`). Specific trusted upstream hostnames can be whitelisted via `--allowed-hosts api.example.com,internal-service.corp`.
