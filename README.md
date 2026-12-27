@@ -855,7 +855,7 @@ docker run --rm -p 8000:8000 \
 
 ## Kubernetes Deployment (Helm)
 
-A production-ready Helm chart is included in `charts/secure-mcp` with **zero clear-text passwords** (all credentials must be supplied via secure files, environment variables, pre-existing Kubernetes Secrets, or HashiCorp Vault) and **end-to-end TLS 1.2+ / HTTPS encryption enabled by default** (`tls.enabled=true`) across all components:
+A production-ready Helm chart is maintained in the dedicated companion repository [**`secure-mcp-helm-charts`**](https://github.com/secure-mcp/secure-mcp-helm-charts) (under `charts/secure-mcp`), featuring **zero clear-text passwords** (all credentials must be supplied via secure files, environment variables, pre-existing Kubernetes Secrets, or HashiCorp Vault) and **end-to-end TLS 1.2+ / HTTPS encryption enabled by default** (`tls.enabled=true`) across all components:
 - **Zero-cleartext credentials (`credentials.*`)**: Pass passwords via `--set-file` / `-f /secure/secrets.yaml` / mounted secret files (`credentials.filePaths.*`), pod environment variable names (`credentials.env.*` / `scripts/helm-install.sh --from-env`), or HashiCorp Vault (`credentials.vault.enabled=true`). Clear-text password fields and clear-text URL passwords are rejected at render time.
 - **Separate observability cache**: Automatically deploys a dedicated **Redis** or **Valkey** pod (`observabilityCache.enabled=true`) when no external observability Redis URL (`observabilityCache.externalUrl`) is provided (`rediss://` / `valkeys://`).
 - **Rate-limiting cache**: **Valkey** (`rateLimitCache.provider=valkey`) or **Redis** (`rateLimitCache.provider=redis`) over TLS (`rediss://` / `valkeys://`).
@@ -863,18 +863,22 @@ A production-ready Helm chart is included in `charts/secure-mcp` with **zero cle
 - **Secret manager**: **HashiCorp Vault** (`vault.enabled=true`, `dev` or `standalone` mode over HTTPS + `VAULT_CACERT`).
 
 ```bash
+# Clone the helm chart repository
+git clone https://github.com/secure-mcp/secure-mcp-helm-charts.git
+cd secure-mcp-helm-charts/charts/secure-mcp
+
 # 1. Install using secure files (--set-file)
-helm install secure-mcp ./charts/secure-mcp \
+helm install secure-mcp . \
   --set-file credentials.files.observabilityCachePassword=/etc/mcp-secrets/obs-cache.pwd \
   --set-file credentials.files.rateLimitCachePassword=/etc/mcp-secrets/ratelimit-cache.pwd \
   --set-file credentials.files.postgresPassword=/etc/mcp-secrets/postgres.pwd \
   --set-file credentials.files.vaultRootToken=/etc/mcp-secrets/vault.token
 
 # 2. Install from host environment variables (streamed over stdin, never in CLI args or disk)
-./charts/secure-mcp/scripts/helm-install.sh --from-env --release secure-mcp
+./scripts/helm-install.sh --from-env --release secure-mcp
 
 # 3. Install resolving all passwords from HashiCorp Vault (zero Kubernetes password Secrets)
-./charts/secure-mcp/scripts/helm-install.sh --from-vault https://vault.corp.internal:8200 --release secure-mcp
+./scripts/helm-install.sh --from-vault https://vault.corp.internal:8200 --release secure-mcp
 ```
 
-See `charts/secure-mcp/README.md` and `charts/secure-mcp/values.yaml` for all configuration options.
+See the [`secure-mcp-helm-charts`](https://github.com/secure-mcp/secure-mcp-helm-charts) repository for full values and configuration documentation (`charts/secure-mcp/README.md` and `charts/secure-mcp/values.yaml`).

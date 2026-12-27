@@ -768,12 +768,18 @@ gcloud builds submit . \
 
 #### Step 3: Install the Helm Chart with Zero Clear-Text Passwords
 
-`charts/secure-mcp` enforces end-to-end TLS 1.2+ (`tls.enabled=true`), deploys dedicated pods for the **Observability Cache** (Redis/Valkey), **Rate-Limiting Cache** (Redis/Valkey), **Tools Database** (PostgreSQL + `pgvector`, MongoDB, or Redis), and **Vault**, and **forbids clear-text passwords**. Pass all credentials via **Vault**, **secure files**, or **environment variables**:
+The production-ready Helm chart is maintained in the companion repository [**`secure-mcp-helm-charts`**](https://github.com/secure-mcp/secure-mcp-helm-charts) (under `charts/secure-mcp`). It enforces end-to-end TLS 1.2+ (`tls.enabled=true`), deploys dedicated pods for the **Observability Cache** (Redis/Valkey), **Rate-Limiting Cache** (Redis/Valkey), **Tools Database** (PostgreSQL + `pgvector`, MongoDB, or Redis), and **Vault**, and **forbids clear-text passwords**. Pass all credentials via **Vault**, **secure files**, or **environment variables**:
+
+```bash
+# Clone the helm chart repository
+git clone https://github.com/secure-mcp/secure-mcp-helm-charts.git
+cd secure-mcp-helm-charts/charts/secure-mcp
+```
 
 **Method A — Resolve All Passwords & OAuth Secrets Directly from HashiCorp Vault (Zero K8s Password Secrets)**:
 
 ```bash
-./charts/secure-mcp/scripts/helm-install.sh \
+./scripts/helm-install.sh \
   --release secure-mcp \
   --namespace mcp-prod \
   --from-vault "https://vault.corp.internal:8200" \
@@ -793,7 +799,7 @@ gcloud builds submit . \
 **Method B — Pass Credentials via Restricted (`0600`) Secure Files (`--set-file` / `--secrets-file`)**:
 
 ```bash
-helm upgrade --install secure-mcp ./charts/secure-mcp \
+helm upgrade --install secure-mcp . \
   --namespace mcp-prod \
   --create-namespace \
   --set image.repository="${REGION}-docker.pkg.dev/${PROJECT_ID}/secure-mcp-repo/secure-mcp" \
@@ -816,7 +822,7 @@ export MCP_VAULT_ROOT_TOKEN="..."
 export MCP_OAUTH_CLIENT_ID="..."
 export MCP_OAUTH_CLIENT_SECRET="..."
 
-./charts/secure-mcp/scripts/helm-install.sh \
+./scripts/helm-install.sh \
   --from-env \
   --release secure-mcp \
   --namespace mcp-prod \

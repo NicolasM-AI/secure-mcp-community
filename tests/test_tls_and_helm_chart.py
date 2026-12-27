@@ -2,7 +2,7 @@
 Test suite for Separate Observability Redis Cache in Helm & End-to-End TLS/HTTPS (`test_tls_and_helm_chart.py`).
 
 Verifies:
-1. Helm chart (`charts/secure-mcp`):
+1. Helm chart (in companion repository `secure-mcp-helm-charts` under `charts/secure-mcp`):
    - Automatically deploys a separate Redis/Valkey StatefulSet + Service (`secure-mcp-observability-cache`)
      when no external observability Redis cache (`observabilityCache.externalUrl`) is provided, and skips
      in-cluster pod deployment when `observabilityCache.externalUrl` is set.
@@ -600,7 +600,10 @@ class TestTLSUtilsAndLiveEndToEndHTTPS(unittest.IsolatedAsyncioTestCase):
         self.assertIn("tls=true", mg_uri)
         self.assertIn("tlsCAFile=%2Ftls%2Fca.crt", mg_uri)
 
-    @unittest.skipUnless(shutil.which("openssl"), "openssl CLI is required for live TLS cert generation")
+    @unittest.skipUnless(
+        shutil.which("openssl") and HAVE_MCP_CLIENT,
+        "openssl CLI and SecureMCPClient (secure-mcp-client) are required for live TLS cert and client tests",
+    )
     async def test_live_end_to_end_https_between_client_mcp_server_oauth_upstream_and_collector(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pki = _generate_test_pki(Path(tmp))

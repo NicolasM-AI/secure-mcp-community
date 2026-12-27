@@ -8,7 +8,7 @@ Ce document décrit les règles de syntaxe, les schémas attendus, les alias pri
 4. [`gateway_config.json` — Throttling, Rate Limiting et Idempotence](#4-gateway_configjson--throttling-rate-limiting-et-idempotence)
 5. [`frontend_auth_config.json` — Authentification Frontend (IdP tiers)](#5-frontend_auth_configjson--authentification-frontend-idp-tiers)
 6. [`agent_onboarding_config.json` — Onboarding et permissions des agents](#6-agent_onboarding_configjson--onboarding-et-permissions-des-agents)
-7. [`charts/secure-mcp/values.yaml` — Paramètres de déploiement Helm](#7-chartssecure-mcpvaluesyaml--paramètres-de-déploiement-helm)
+7. [Paramètres de déploiement Helm (`values.yaml` dans `secure-mcp-helm-charts`)](#7-paramètres-de-déploiement-helm-valuesyaml-dans-secure-mcp-helm-charts)
 
 ---
 
@@ -686,9 +686,9 @@ Champs optionnels : `agent_id` (`id`) et `metadata` (`object`).
 
 ---
 
-## 7. `charts/secure-mcp/values.yaml` — Paramètres de déploiement Helm
+## 7. Paramètres de déploiement Helm (`values.yaml` dans `secure-mcp-helm-charts`)
 
-Le chart Kubernetes ([`charts/secure-mcp/values.yaml`](./charts/secure-mcp/values.yaml), validé par [`charts/secure-mcp/values.schema.json`](./charts/secure-mcp/values.schema.json)) suit des règles strictes de livraison des secrets et de chiffrement :
+Le chart Kubernetes officiel est maintenu dans le dépôt compagnon **`secure-mcp-helm-charts`** (sous `charts/secure-mcp/values.yaml`, validé par `charts/secure-mcp/values.schema.json`). Il suit des règles strictes de livraison des secrets et de chiffrement :
 
 * **`credentials.source`** : `"auto"` (défaut), `"file"`, `"env"`, `"vault"` ou `"existingSecret"`.
   * **`credentials.files.*`** : contenu lu uniquement au moment du `helm install --set-file credentials.files.<clé>=/chemin/secret` et injecté en `data` base64 (jamais `stringData` en clair dans `values.yaml`).

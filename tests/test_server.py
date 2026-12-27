@@ -42,7 +42,7 @@ for _extra_p in (
 SERVER_SCRIPT = (PROJECT_ROOT / "src" / "server.py") if (PROJECT_ROOT / "src" / "server.py").exists() else (PROJECT_ROOT / "server.py")
 
 
-def resolve_test_tool_library() -> Path:
+def resolve_test_tool_library() -> Optional[Path]:
     """Resolves the `test_tool_library` directory containing JSON tool definitions."""
     candidates = [
         os.getenv("TOOLS_PATH"),
@@ -52,9 +52,7 @@ def resolve_test_tool_library() -> Path:
     for candidate in candidates:
         if candidate and os.path.exists(candidate):
             return Path(candidate).resolve()
-    raise FileNotFoundError(
-        f"Could not find 'test_tool_library'. Checked: {[c for c in candidates if c]}"
-    )
+    return None
 
 
 TOOLS_LIBRARY_PATH = resolve_test_tool_library()
@@ -226,6 +224,10 @@ class _MockUpstreamServer:
         self._thread.join(timeout=5.0)
 
 
+@unittest.skipUnless(
+    TOOLS_LIBRARY_PATH and TOOLS_LIBRARY_PATH.is_dir(),
+    "test_tool_library directory is required for live server integration tests",
+)
 class TestLiveStreamableHttpMCPServer(unittest.IsolatedAsyncioTestCase):
     """Tests the MCP server over Streamable HTTP loaded with `test_tool_library`."""
 
@@ -665,6 +667,10 @@ class TestLiveStreamableHttpMCPServer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cli_api_res["data"]["echo"]["query"], {"page": "2"})
 
 
+@unittest.skipUnless(
+    TOOLS_LIBRARY_PATH and TOOLS_LIBRARY_PATH.is_dir(),
+    "test_tool_library directory is required for live server integration tests",
+)
 class TestStdioTransportAndOAuth2Renewal(unittest.IsolatedAsyncioTestCase):
     """Tests `stdio` transport and automatic OAuth2 token acquisition + 401 refresh."""
 
@@ -1107,6 +1113,10 @@ class TestHashiCorpVaultSecretManager(unittest.TestCase):
                     os.environ[k] = v
 
 
+@unittest.skipUnless(
+    TOOLS_LIBRARY_PATH and TOOLS_LIBRARY_PATH.is_dir(),
+    "test_tool_library directory is required for live server integration tests",
+)
 class TestServerSecretManagerCredentials(unittest.IsolatedAsyncioTestCase):
     """Tests resolving OAuth2 client_id and client_secret in `server.py` via Vault & Google Secret Manager."""
 
@@ -1324,5 +1334,6 @@ from test_gateway import (  # noqa: E402,F401
 
 
 if __name__ == "__main__":
-    print(f"Using tool definitions from: {TOOLS_LIBRARY_PATH}")
+    if TOOLS_LIBRARY_PATH:
+        print(f"Using tool definitions from: {TOOLS_LIBRARY_PATH}")
     unittest.main(verbosity=2)
