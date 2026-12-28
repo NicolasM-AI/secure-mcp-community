@@ -35,6 +35,11 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
 try:
+    import yaml
+except ImportError:
+    yaml = None
+
+try:
     from agent_permissioning import (
         AgentPermissioning,
         AgentPermissionning,
@@ -502,16 +507,35 @@ class AgentOnboardingPolicy:
             return cls()
         if isinstance(raw, cls):
             return copy.deepcopy(raw)
+
+        def _parse_content(content: str, source_label: str = "") -> Dict[str, Any]:
+            if source_label.endswith((".yaml", ".yml")) and yaml is not None:
+                parsed = yaml.safe_load(content)
+            else:
+                try:
+                    parsed = json.loads(content)
+                except Exception:
+                    if yaml is not None:
+                        parsed = yaml.safe_load(content)
+                    else:
+                        raise
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Agent onboarding policy must be an object/dict (got {type(parsed).__name__}).")
+            return parsed
+
         if isinstance(raw, os.PathLike):
-            with open(os.fspath(raw), "r", encoding="utf-8") as f:
-                data = json.load(f)
+            fpath = os.fspath(raw)
+            with open(fpath, "r", encoding="utf-8") as f:
+                data = _parse_content(f.read(), fpath)
         elif isinstance(raw, str):
             trimmed = raw.strip()
             if trimmed.startswith("{"):
                 data = json.loads(trimmed)
-            else:
+            elif os.path.exists(trimmed):
                 with open(trimmed, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                    data = _parse_content(f.read(), trimmed)
+            else:
+                data = _parse_content(trimmed, "inline_string")
         elif isinstance(raw, dict):
             data = dict(raw)
         else:
@@ -552,6 +576,9 @@ class AgentOnboardingPolicy:
                 str(norm["admin_api_key_env"]) if norm.get("admin_api_key_env") else None
             ),
         )
+
+    from_dict_or_file = from_raw
+    from_file = from_raw
 
     def to_dict(self) -> Dict[str, Any]:
         return {

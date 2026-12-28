@@ -25,7 +25,10 @@ AI Agent (SecureMCPClient / MCP SDK)
 │                         Secure MCP Server (src/server.py)                 │
 │  ┌────────────────────┐  ┌───────────────────────┐  ┌──────────────────┐  │
 │  │ FrontendAuthFacade │─▶│ PermissionController  │─▶│  PolicyManager   │  │
-│  └────────────────────┘  └───────────────────────┘  └────────┬─────────┘  │
+│  └────────────────────┘  └───────────────────────┘  └───┬──────────┬───┘  │
+│                                                         │          │      │
+│                                             PolicyStore ▼          ▼ HITL │
+│                                             (policy_store.py) (hitl.py)   │
 │                                                              │            │
 │  ┌────────────────────┐  ┌───────────────────────┐           ▼            │
 │  │ ObservabilityMgr   │◀─│      MCPGateway       │◀─┌──────────────────┐  │
@@ -1175,29 +1178,93 @@ PYTHONPATH=src .venv/bin/python src/observability_client.py \
 
 ---
 
-## 10. Policy Framework, Server-Side HITL & SSRF Protection
+## 10. Policy Framework, Multi-Backend Store, Server-Side HITL & SSRF Protection
 
-Secure MCP incorporates a declarative policy engine (`src/policy.py`) and network security controls (`src/generic_proxy.py`) to govern tool execution before requests reach upstream APIs.
+Secure MCP incorporates a modular policy framework, dedicated persistence store, and Human-in-the-Loop execution engine to govern tool calls before requests reach upstream APIs.
 
-### 10.1 GlobalPolicy and ToolPolicy Lifecycle
+### 10.1 Subsystem Architecture & Separation of Concerns
 
-Policies determine whether tool calls require authentication, whether unregistered endpoints are rejected, whether write operations require human approval, and how telemetry data is redacted:
+The policy and governance capabilities are divided into four dedicated modules:
 
-- **`GlobalPolicy`**: Loaded at startup or retrieved from the `global_policy` collection/table. Sets server-wide defaults:
-  - `require_authentication: true` (default): Reject unauthenticated tool calls.
-  - `registry_only: true` (default): Disallow calling endpoints not defined in the tool registry (blocks raw `call_api` to arbitrary hosts and arbitrary inline configurations in `call_from_config`).
-  - `call_api_disabled`: When `true`, completely disables the generic `call_api` tool.
-  - `server_side_hitl: true`: Enforces server-side approval gates for tools marked with `requireHITLHint: true` or write/destructive operations.
-- **`ToolPolicy`**: Per-tool policies stored in the `tool_policy` table/collection. When a tool is uploaded or registered, an associated policy record is automatically initialized.
-- **`PolicyBehavior`**: Governs whether a tool policy can override global defaults:
-  - `allow_tool_override`: Global switch for tool overrides.
-  - `locked_fields`: Critical security fields (e.g., `require_authentication`, `registry_only`) that cannot be relaxed by individual tool policies if locked by `GlobalPolicy`.
+1. **`src/policy.py` (Data Structures & Models)**:
+   - `Policy`: Abstract base policy representation.
+   - `GlobalPolicy`: Server-wide defaults (`require_auth`, `registry_only`, `disable_call_api`, `default_hitl_timeout`).
+   - `ToolPolicy`: Tool-specific overrides (`require_auth`, `approval_required`, `hitl_config`, `dynamic_triggers`).
+   - `HITLConfig`: Configuration for Human-in-the-Loop approvals (`approvers`, `timeout_seconds`, `auto_reject_on_timeout`, `escalation_channel`).
+   - `PolicyBehavior`: Precedence and override rules (`allow_tool_override`, `locked_fields`, `precedence_mode`).
+   - `PolicyDecision`: Evaluation outcome (`allowed`, `reason`, `requires_hitl`, `hitl_config`).
 
-### 10.2 Server-Side Human-in-the-Loop (HITL) Gate
+2. **`src/policy_store.py` (Multi-Backend Persistence)**:
+   - Decoupled from evaluation logic; manages persistence across backends:
+     - `InMemoryPolicyStore`: Default lightweight store for testing and single-node setups.
+     - `RedisPolicyStore` / Valkey: High-throughput distributed key-value policy storage.
+     - `PostgresPolicyStore`: Relational storage with JSONB columns.
+     - `MongoPolicyStore`: Document-based collection storage.
+     - `FirestorePolicyStore`: Cloud-native NoSQL document store.
+   - Supports exporting and importing entire policy bundles in **YAML** (`.yaml`, `.yml`) and **JSON** (`.json`).
+
+3. **`src/hitl.py` (Human-in-the-Loop Execution Engine)**:
+   - `ApprovalRecord`: Structured record capturing `approval_id`, `tool_name`, sanitized `inputs`, execution `context` (`agent_id`, `user_id`, `session_id`, `client_ip`), timestamps, and current `status`.
+   - `ApprovalStatus`: Enum tracking lifecycle: `PENDING`, `APPROVED`, `REJECTED`, `EXPIRED`.
+   - `HITLManager`: Thread-safe approval queue manager handling creation, lookup, approval, rejection, timeout evaluation, and batch decisions.
+
+4. **`src/policy_manager.py` (Coordination & Enforcement)**:
+   - Coordinates the active `PolicyStore` and `HITLManager`.
+   - Resolves precedence between `GlobalPolicy` and `ToolPolicy`.
+   - Evaluates pre-flight policy rules on inbound `call_api` and `call_from_config`.
+   - Intercepts calls requiring approval, returning `approval_required` payloads with unique `approval_id` references.
+
+### 10.2 Policy Precedence & Superseding Modes
+
+When evaluating policies, `PolicyManager` reconciles global rules with per-tool overrides using one of three configurable precedence strategies:
+
+- **`global_locked`**: Global security policies always override and take precedence over individual tool settings. Any tool attempt to relax a global requirement (e.g., bypassing auth or registry-only) is rejected.
+- **`tool_preferred`**: Explicit tool policies override corresponding global policy defaults. Useful when specific trusted internal tools have customized auth or approval rules.
+- **`most_restrictive`**: Strict union—if either global policy or tool policy requires auth or HITL approval, the gate is enforced.
+
+Precedence can be inspected and updated at runtime via `GET /policies/precedence` and `POST /policies/precedence`.
+
+### 10.3 HTTP REST API for Policies and Approvals
+
+Secure MCP exposes REST endpoints for policy administration and HITL governance:
+
+#### Policy Management Endpoints
+- `GET /policies`: Retrieve active policy configuration, global policy, tool policies, and precedence strategy.
+- `GET /policies/global`: Retrieve the active `GlobalPolicy`.
+- `POST /policies/global`: Update the `GlobalPolicy` (JSON or YAML body).
+- `GET /policies/tools`: List all registered `ToolPolicy` definitions.
+- `GET /policies/tools/{tool_name}`: Retrieve the policy for a specific tool.
+- `POST /policies/tools/{tool_name}`: Create or update a tool-specific policy.
+- `DELETE /policies/tools/{tool_name}`: Delete a tool policy (falls back to global policy).
+- `GET /policies/precedence`: Get current precedence mode (`global_locked`, `tool_preferred`, `most_restrictive`).
+- `POST /policies/precedence`: Set precedence mode (`{"precedence": "tool_preferred"}`).
+- `GET /policies/bundle`: Export the full policy bundle (global policy + all tool policies + precedence).
+- `POST /policies/apply`: Import and apply a multi-policy bundle from JSON or YAML payload.
+
+#### Human-in-the-Loop Approval Endpoints
+- `GET /approvals`: List approval records (supports filtering by `?status=pending|approved|rejected|expired`).
+- `GET /approvals/{approval_id}`: Retrieve detailed context and inputs for a pending approval.
+- `POST /approvals/{approval_id}/approve`: Approve a gated tool execution (`{"comment": "...", "reviewer": "..."}`).
+- `POST /approvals/{approval_id}/reject`: Reject a gated tool execution (`{"reason": "...", "reviewer": "..."}`).
+- `POST /approvals/batch`: Process batch decisions from a JSON or YAML file (`{"decisions": [{"approval_id": "...", "decision": "approve"}]}`).
+
+### 10.4 Universal YAML & JSON Configuration Support
+
+Every configuration subsystem within Secure MCP natively accepts both **JSON** and **YAML** formats:
+
+- `server_config.yaml` / `server_config.json`: Server-wide settings, ports, secret managers, and database URLs.
+- `tools.yaml` / `tools.json` / directory of `.yaml` and `.json` files: Declarative tool catalog.
+- `gateway_config.yaml` / `gateway_config.json`: Throttling, rate-limiting, and idempotency rules across 5 scopes.
+- `frontend_auth_config.yaml` / `frontend_auth_config.json`: Third-party IdP facades, PKCE, and password policies.
+- `agent_onboarding_config.yaml` / `agent_onboarding_config.json`: Agent identity onboarding rules and permissions.
+- `policy_bundle.yaml` / `policy_bundle.json`: Multi-policy bundles and precedence rules.
+- `decisions.yaml` / `decisions.json`: HITL batch approval decisions.
+
+### 10.5 Server-Side Human-in-the-Loop (HITL) Gate Execution
 
 When an agent invokes a tool that requires human approval (`requireHITLHint: true` or write operation under HITL policy):
 
-1. The server pauses execution and responds with:
+1. The server intercepts execution and returns:
    ```json
    {
      "status": "approval_required",
@@ -1206,17 +1273,20 @@ When an agent invokes a tool that requires human approval (`requireHITLHint: tru
      "message": "Tool execution requires human approval before proceeding."
    }
    ```
-2. The approval request is tracked in `PolicyManager`.
-3. An authorized human operator reviews the pending request and approves it via the API:
+2. The approval request is tracked in `HITLManager`.
+3. An authorized reviewer inspects and approves the request:
    ```bash
-   curl -X POST http://127.0.0.1:8000/approvals/approve \
-     -H "Authorization: Bearer ${ADMIN_OR_REVIEWER_TOKEN}" \
+   curl -X POST http://127.0.0.1:8000/approvals/appr_9a8b7c6d5e4f3a2b/approve \
      -H "Content-Type: application/json" \
-     -d '{"approval_id": "appr_9a8b7c6d5e4f3a2b"}'
+     -d '{"comment": "Verified transaction", "reviewer": "ops_lead@corp"}'
    ```
-4. Once approved, repeating the call with the valid `approval_id` executes the tool.
+   Or via the CLI in `secure-mcp-client`:
+   ```bash
+   secure-mcp approvals approve appr_9a8b7c6d5e4f3a2b --comment "Verified transaction" --reviewer "ops_lead@corp"
+   ```
+4. Once approved, the agent re-dispatches the call, which resolves successfully.
 
-### 10.3 Strict SSRF Protection
+### 10.6 Strict SSRF Protection
 
 `ProxyService` (`src/generic_proxy.py`) enforces strict validation against Server-Side Request Forgery before dispatching outbound HTTP requests:
 

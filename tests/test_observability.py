@@ -20,6 +20,7 @@ Covers:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -720,6 +721,10 @@ class TestObservabilityClientExportersAndHTTPServer(unittest.IsolatedAsyncioTest
                 "unique_tool_call_id": "tc_frank_503",
             },
         )
+        await self.server.observability.probe_endpoint_ping(
+            f"{self.upstream.base_url}/v1/down"
+        )
+        await asyncio.sleep(0.05)
 
         # Connect ObservabilityClient purely over HTTP (`server_url=...`)
         http_obs_client = ObservabilityClient(server_url=self.server_url)

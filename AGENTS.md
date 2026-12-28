@@ -55,7 +55,10 @@ secure-mcp-community/
 │   ├── frontend_auth_config.py    # Config parser, workflow definitions, validated_id_types & password_policy
 │   ├── agent_onboarding.py        # AgentIdentity, AgentOnboardingPolicy & POST /agents/onboard validator
 │   ├── agent_permissioning.py     # AgentPermissioning, PermissionController & PermissionRequestHandler
-│   ├── policy.py                  # Policy framework (Policy, GlobalPolicy, ToolPolicy, PolicyBehavior, PolicyStore, PolicyManager, HITL approvals)
+│   ├── policy.py                  # Policy structures & models (Policy, GlobalPolicy, ToolPolicy, HITLConfig, PolicyBehavior, PolicyDecision)
+│   ├── policy_store.py            # Dedicated PolicyStore multi-backend persistence (memory, Redis/Valkey, Postgres, Mongo, Firestore, JSON/YAML bundles)
+│   ├── hitl.py                    # Dedicated Human-in-the-Loop execution engine (ApprovalRecord, ApprovalStatus, HITLManager)
+│   ├── policy_manager.py          # Central PolicyManager coordinating store, precedence/superseding, HITL gating & evaluation
 │   ├── schema_controller.py       # Declarative input validator (types, ranges, regex, IBAN MOD-97, email, phone, edit distance)
 │   ├── gateway_config_manager.py  # Throttling, rate-limiting & idempotency policy parser and scope merger
 │   ├── gateway.py                 # MCPGateway & InMemoryGatewayDatabase / Redis-Valkey rate-limit execution
@@ -70,6 +73,7 @@ secure-mcp-community/
 │   ├── test_gateway.py            # Gateway scopes, throttling, rate-limiting & idempotency tests
 │   ├── test_observability.py      # Telemetry redaction, isolated DB & observability HTTP endpoint tests
 │   ├── test_policy.py             # Policy hierarchy, store, overrides, HITL approvals & registry-only tests
+│   ├── test_policy_store_and_client.py # Dedicated PolicyStore multi-backend & PolicyClient HTTP/direct store tests
 │   ├── test_schema_controller.py  # Declarative input schema validation tests
 │   ├── test_server.py             # End-to-end Streamable HTTP & stdio MCP server test suite
 │   ├── test_ssrf_protection.py    # SSRF protection, loopback/private/metadata blocking & redirect guard tests

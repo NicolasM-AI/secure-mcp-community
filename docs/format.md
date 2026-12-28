@@ -3,36 +3,42 @@
 Ce document décrit les règles de syntaxe, les schémas attendus, les alias pris en charge et les valeurs par défaut de **`tools.json`** ainsi que de l'ensemble des fichiers de paramètres utilisés par **Secure MCP** :
 
 1. [Règles générales et ordre de priorité](#1-règles-générales-et-ordre-de-priorité)
-2. [`tools.json` — Définitions d'outils et contrôle de schéma](#2-toolsjson--définitions-doutils-et-contrôle-de-schéma)
-3. [`server_config.json` — Configuration globale du serveur MCP](#3-server_configjson--configuration-globale-du-serveur-mcp)
-4. [`gateway_config.json` — Throttling, Rate Limiting et Idempotence](#4-gateway_configjson--throttling-rate-limiting-et-idempotence)
-5. [`frontend_auth_config.json` — Authentification Frontend (IdP tiers)](#5-frontend_auth_configjson--authentification-frontend-idp-tiers)
-6. [`agent_onboarding_config.json` — Onboarding et permissions des agents](#6-agent_onboarding_configjson--onboarding-et-permissions-des-agents)
-7. [Paramètres de déploiement Helm (`values.yaml` dans `secure-mcp-helm-charts`)](#7-paramètres-de-déploiement-helm-valuesyaml-dans-secure-mcp-helm-charts)
+2. [`tools.json` / `tools.yaml` — Définitions d'outils et contrôle de schéma](#2-toolsjson--toolsyaml--définitions-doutils-et-contrôle-de-schéma)
+3. [`server_config.json` / `server_config.yaml` — Configuration globale du serveur MCP](#3-server_configjson--server_configyaml--configuration-globale-du-serveur-mcp)
+4. [`gateway_config.json` / `gateway_config.yaml` — Throttling, Rate Limiting et Idempotence](#4-gateway_configjson--gateway_configyaml--throttling-rate-limiting-et-idempotence)
+5. [`frontend_auth_config.json` / `frontend_auth_config.yaml` — Authentification Frontend (IdP tiers)](#5-frontend_auth_configjson--frontend_auth_configyaml--authentification-frontend-idp-tiers)
+6. [`agent_onboarding_config.json` / `agent_onboarding_config.yaml` — Onboarding et permissions des agents](#6-agent_onboarding_configjson--agent_onboarding_configyaml--onboarding-et-permissions-des-agents)
+7. [`policy_bundle.json` / `policy_bundle.yaml` — Définition des politiques et gouvernance HITL](#7-policy_bundlejson--policy_bundleyaml--définition-des-politiques-et-gouvernance-hitl)
+8. [`decisions.json` / `decisions.yaml` — Fichier de décisions Human-in-the-Loop (HITL) en lot](#8-decisionsjson--decisionsyaml--fichier-de-décisions-human-in-the-loop-hitl-en-lot)
+9. [Paramètres de déploiement Helm (`values.yaml` dans `secure-mcp-helm-charts`)](#9-paramètres-de-déploiement-helm-valuesyaml-dans-secure-mcp-helm-charts)
 
 ---
 
 ## 1. Règles générales et ordre de priorité
 
-* **Encodage et format** : Tous les fichiers de configuration sont encodés en **UTF-8**. Le format standard est **JSON** (`gateway_config` accepte également **YAML** si `PyYAML` est installé ; le chart Helm utilise `values.yaml`).
-* **Casse des clés** : La majorité des parseurs (`server_config.json`, `schema_control`, `frontend_auth_config.json`, `agent_onboarding_config.json`) normalisent automatiquement le `kebab-case` en `snake_case` (ex. `"client-id-secret"` $\rightarrow$ `"client_id_secret"`). Privilégiez `snake_case` par cohérence.
+* **Encodage et formats acceptés** : Tous les fichiers de configuration sont encodés en **UTF-8**. L'ensemble de la suite Secure MCP (`secure-mcp-community` et `secure-mcp-client`) prend en charge de façon universelle le format **JSON** (`.json`) ainsi que le format **YAML** (`.yaml`, `.yml`). La détection s'effectue automatiquement selon l'extension du fichier ou par analyse de syntaxe via `yaml.safe_load`.
+* **Casse des clés** : La majorité des parseurs (`server_config`, `schema_control`, `frontend_auth_config`, `agent_onboarding_config`, `policy_bundle`) normalisent automatiquement le `kebab-case` en `snake_case` (ex. `"client-id-secret"` $\rightarrow$ `"client_id_secret"`). Privilégiez `snake_case` par cohérence.
 * **Ordre de priorité au démarrage (`server.py`)** :
   1. Arguments de ligne de commande (`--flag`)
-  2. Fichier `server_config.json` (`--server-config` ou `SERVER_CONFIG`)
+  2. Fichier `server_config.json` ou `server_config.yaml` (`--server-config` ou `SERVER_CONFIG`)
   3. Variables d'environnement (`TOKEN_URL`, `TOOLS_PATH`, `VAULT_ADDR`, etc.)
   4. Valeurs par défaut internes
-* **Résolution des chemins relatifs** : Dans `server_config.json`, les chemins relatifs vers `tools_path`, `gateway_config`, `frontend_auth_config` et `agent_onboarding_config` sont résolus par rapport au répertoire courant, puis automatiquement par rapport au dossier contenant `server_config.json`.
-* **Zéro secret en clair** : Les jetons d'accès aux gestionnaires de secrets (`secret_manager.key` pour Vault, `client_id_env` / `client_secret_env` pour le frontend, `admin_api_key_env`, `connection.api_key`) doivent référencer des **noms de variables d'environnement** (ou des secrets Vault / Google Secret Manager), jamais des secrets en clair dans les fichiers JSON.
+* **Ordre de précédence des politiques de sécurité (`PolicyManager`)** :
+  1. `global_locked` (défaut) : La `GlobalPolicy` fait autorité absolue ; une `ToolPolicy` ne peut qu'ajouter des restrictions.
+  2. `tool_preferred` : Une `ToolPolicy` déclarée spécifiquement pour un outil surcharge les paramètres globaux.
+  3. `most_restrictive` : La règle la plus stricte l'emporte dynamiquement champ par champ.
+* **Résolution des chemins relatifs** : Dans `server_config`, les chemins relatifs vers `tools_path`, `gateway_config`, `frontend_auth_config`, `agent_onboarding_config` et `policy_file` sont résolus par rapport au répertoire courant, puis automatiquement par rapport au dossier contenant le fichier de configuration du serveur.
+* **Zéro secret en clair** : Les jetons d'accès aux gestionnaires de secrets (`secret_manager.key` pour Vault, `client_id_env` / `client_secret_env` pour le frontend, `admin_api_key_env`, `connection.api_key`) doivent référencer des **noms de variables d'environnement** (ou des secrets Vault / Google Secret Manager), jamais des secrets en clair dans les fichiers JSON ou YAML.
 
 ---
 
-## 2. `tools.json` — Définitions d'outils et contrôle de schéma
+## 2. `tools.json` / `tools.yaml` — Définitions d'outils et contrôle de schéma
 
-Chargé via `--tools-path` (`TOOLS_PATH`), importé en base via `src/tool_registry_client.py`, ou transmis directement à `call_from_config`.
+Chargé via `--tools-path` (`TOOLS_PATH`), importé en base via `src/tool_registry_client.py` (ou `secure-mcp-tools` / `secure-mcp tool push`), ou transmis directement à `call_from_config`.
 
 ### 2.1 Formes racines acceptées
 
-Le chargeur (`ToolRegistry` / `extract_tools_from_source`) accepte **4 structures** :
+Le chargeur (`ToolRegistry` / `extract_tools_from_source` / `config_loader.py`) accepte **4 structures**, indifféremment en JSON ou en YAML :
 
 1. **Catalogue objet (recommandé)** :
    ```json
@@ -328,24 +334,25 @@ Placé à la racine de l'outil (`tool.errors`) ou dans `tool.data.errors`. Accep
 
 ---
 
-## 3. `server_config.json` — Configuration globale du serveur MCP
+## 3. `server_config.json` / `server_config.yaml` — Configuration globale du serveur MCP
 
-Chargé via `--server-config` (`-f`) ou la variable d'environnement `SERVER_CONFIG` (`load_server_config` dans `src/server.py`).
+Chargé via `--server-config` (`-f`) ou la variable d'environnement `SERVER_CONFIG` (`load_server_config` dans `src/server.py`). Le fichier peut être fourni indifféremment en format **JSON** (`.json`) ou **YAML** (`.yaml`, `.yml`).
 
-* **Utilisation avec Docker au runtime** : montez le fichier (et tout dossier référencé par `tools_path`, `gateway_config`, `frontend_auth_config`, `agent_onboarding_config`) en lecture seule via `-v "$(pwd)/config:/config:ro"` puis passez `--server-config /config/server_config.json` ou `-e SERVER_CONFIG=/config/server_config.json`. Définissez `"host": "0.0.0.0"` dans `server_config.json` pour exposer le port du conteneur (`-p`) et assurez-vous que les fichiers montés sont lisibles par l'utilisateur non-root `mcp` (`uid=10001`, ex. `chmod 0644` ou `--user "$(id -u):$(id -g)"`).
+* **Utilisation avec Docker au runtime** : montez le fichier (et tout dossier référencé par `tools_path`, `gateway_config`, `frontend_auth_config`, `agent_onboarding_config`, `policy_file`) en lecture seule via `-v "$(pwd)/config:/config:ro"` puis passez `--server-config /config/server_config.json` (ou `.yaml`) ou `-e SERVER_CONFIG=/config/server_config.yaml`. Définissez `"host": "0.0.0.0"` dans la configuration pour exposer le port du conteneur (`-p`) et assurez-vous que les fichiers montés sont lisibles par l'utilisateur non-root `mcp` (`uid=10001`, ex. `chmod 0644` ou `--user "$(id -u):$(id -g)"`).
 
 ### 3.1 Organisation des sections
 
 Les clés peuvent être placées **à plat à la racine** ou regroupées dans les sous-objets dédiés suivants :
 * `secret_manager` : connexion à **HashiCorp Vault** ou **Google Secret Manager** et références des secrets OAuth2 backend.
 * `oauth` (alias : `auth`, `backend_auth`) : configuration OAuth2 `client_credentials` vers les API amont.
-* `registry` : source du registre d'outils (`json`, `postgres`, `redis`, `mongodb`, `firestore`, `memory`).
+* `registry` : source du registre d'outils (`json`, `yaml`, `postgres`, `redis`, `mongodb`, `firestore`, `memory`).
 * `server` : transport MCP, hôte, port, URL de base, mode mock, `schema_control_enabled`.
 * `tls` : certificats serveur HTTPS et mTLS.
 * `observability` : activation et URL Redis/Valkey dédiée à l'observabilité.
-* `gateway` / `gateway_config` : chemin vers `gateway_config.json` ou objet inline (voir § 4).
-* `frontend_auth` / `frontend_auth_config` : chemin vers `frontend_auth_config.json` ou objet inline (voir § 5).
-* `agent_onboarding` / `agent_onboarding_config` (alias `onboarding_config`) : chemin vers `agent_onboarding_config.json` ou objet inline (voir § 6).
+* `gateway` / `gateway_config` : chemin vers `gateway_config.json` / `.yaml` ou objet inline (voir § 4).
+* `frontend_auth` / `frontend_auth_config` : chemin vers `frontend_auth_config.json` / `.yaml` ou objet inline (voir § 5).
+* `agent_onboarding` / `agent_onboarding_config` (alias `onboarding_config`) : chemin vers `agent_onboarding_config.json` / `.yaml` ou objet inline (voir § 6).
+* `policy` / `policy_file` / `policy_config` : chemin vers `policy_bundle.json` / `.yaml` ou objet inline (voir § 7).
 
 ### 3.2 Paramètres détaillés de `server_config.json`
 
@@ -433,7 +440,7 @@ Trois notations sont prises en charge :
 
 ---
 
-## 4. `gateway_config.json` — Throttling, Rate Limiting et Idempotence
+## 4. `gateway_config.json` / `gateway_config.yaml` — Throttling, Rate Limiting et Idempotence
 
 Chargé via `--gateway-config`, `GATEWAY_CONFIG`, ou la clé `gateway` / `gateway_config` de `server_config.json` (`gateway_config_manager.py`). Supporte **JSON** et **YAML**.
 
@@ -518,9 +525,9 @@ Accepte `true` (active avec les valeurs par défaut), `false`, ou un objet :
 
 ---
 
-## 5. `frontend_auth_config.json` — Authentification Frontend (IdP tiers)
+## 5. `frontend_auth_config.json` / `frontend_auth_config.yaml` — Authentification Frontend (IdP tiers)
 
-Chargé via `--frontend-auth-config`, `FRONTEND_AUTH_CONFIG` ou `server_config.json` (`frontend_auth_config.py`). Configure l'authentification des utilisateurs/clients auprès d'un serveur d'identité tiers avant l'exécution des outils MCP.
+Chargé via `--frontend-auth-config`, `FRONTEND_AUTH_CONFIG` ou `server_config.json` / `server_config.yaml` (`frontend_auth_config.py`). Configure l'authentification des utilisateurs/clients auprès d'un serveur d'identité tiers avant l'exécution des outils MCP. Les formats **JSON** et **YAML** sont acceptés.
 
 ### 5.1 Structure racine
 
@@ -614,9 +621,9 @@ Supporte le mode **multi-fournisseurs** (recommandé) ou un objet fournisseur un
 
 ---
 
-## 6. `agent_onboarding_config.json` — Onboarding et permissions des agents
+## 6. `agent_onboarding_config.json` / `agent_onboarding_config.yaml` — Onboarding et permissions des agents
 
-Chargé via `--agent-onboarding-config`, `AGENT_ONBOARDING_CONFIG` ou `server_config.json` (`agent_onboarding.py` & `agent_permissioning.py`).
+Chargé via `--agent-onboarding-config`, `AGENT_ONBOARDING_CONFIG` ou `server_config.json` / `server_config.yaml` (`agent_onboarding.py` & `agent_permissioning.py`). Les formats **JSON** et **YAML** sont acceptés.
 
 ### 6.1 Règles de politique (`AgentOnboardingPolicy`)
 
@@ -686,7 +693,194 @@ Champs optionnels : `agent_id` (`id`) et `metadata` (`object`).
 
 ---
 
-## 7. Paramètres de déploiement Helm (`values.yaml` dans `secure-mcp-helm-charts`)
+## 7. `policy_bundle.json` / `policy_bundle.yaml` — Définition des politiques et gouvernance HITL
+
+Chargé au démarrage du serveur via `--policy-file` (`POLICY_FILE`), ou administré dynamiquement à chaud via les routes REST `/policies/*` et la CLI `secure-mcp-policies` / `secure-mcp policy push`. Les fichiers peuvent être rédigés indifféremment en **JSON** ou en **YAML**.
+
+### 7.1 Structure racine du bundle (`PolicyBundle`)
+
+Un bundle regroupe la politique globale, la stratégie de précédence et les politiques spécifiques par outil :
+
+| Clé | Type | Requis | Défaut | Description |
+| :--- | :--- | :---: | :--- | :--- |
+| `version` | `string` | Non | `"1.0"` | Version du format de bundle de politiques. |
+| `precedence` | `string` | Non | `"global_locked"` | Stratégie d'arbitrage entre `GlobalPolicy` et `ToolPolicy` : `"global_locked"`, `"tool_preferred"` ou `"most_restrictive"`. |
+| `global_policy` | `object` | Non | `{}` | Règles de gouvernance par défaut s'appliquant à tous les outils du catalogue. |
+| `tool_policies` | `object` | Non | `{}` | Dictionnaire `{ "<nom_outil>": { ... } }` contenant les règles spécifiques par outil. |
+
+### 7.2 Schéma des règles (`GlobalPolicy` et `ToolPolicy`)
+
+Chaque politique globale ou par outil peut déclarer les contraintes suivantes :
+
+| Clé | Type | Défaut | Description |
+| :--- | :--- | :--- | :--- |
+| `auth_required` | `boolean` | `true` | Exige une session ou un jeton d'authentification valide pour exécuter l'outil. |
+| `registry_only` | `boolean` | `true` | Interdit l'appel d'endpoints arbitraires non déclarés préalablement dans le registre d'outils. |
+| `allowed_schemes` | `string[]` | `["https", "http"]` | Schémas d'URL amont autorisés (ex. interdire `http` en production). |
+| `allowed_domains` | `string[]` | `[]` *(tous autorisés)* | Liste blanche de domaines ou FQDN autorisés (supporte les wildcards tels que `*.acme.corp`). |
+| `blocked_domains` | `string[]` | `[]` | Liste noire de domaines formellement interdits (l'emporte sur `allowed_domains`). |
+| `allowed_tools` | `string[]` | `["*"]` | Liste des noms d'outils MCP autorisés. |
+| `blocked_tools` | `string[]` | `[]` | Liste des noms d'outils MCP formellement interdits. |
+| `allowed_methods` | `string[]` | `[]` *(toutes autorisées)* | Méthodes HTTP autorisées (`GET`, `POST`, `PUT`, `DELETE`, etc.). |
+| `blocked_methods` | `string[]` | `[]` | Méthodes HTTP interdites. |
+| `rate_limit` | `int` | `null` | Limite optionnelle de requêtes par minute appliquée par la politique. |
+| `hitl` / `hitl_config` | `object` | `null` | Configuration de la porte d'approbation humaine avant exécution (voir § 7.3). |
+
+### 7.3 Bloc `hitl` / `hitl_config` (Human-in-the-Loop)
+
+Lorsqu'une politique active HITL, tout appel d'outil déclenche la création d'un enregistrement d'approbation (`ApprovalRecord`), suspend l'appel et retourne un statut `403 pending_approval` contenant un `approval_id`.
+
+| Clé | Type | Défaut | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `boolean` | `false` | Active la suspension systématique pour approbation humaine. |
+| `approvers` | `string[]` | `[]` | Liste des identifiants d'utilisateurs, adresses email ou rôles habilités à valider la demande. |
+| `timeout_seconds` | `float` | `300.0` | Délai maximum en secondes alloué pour recueillir la décision humaine (défaut : 5 minutes). |
+| `auto_reject_on_timeout` | `boolean` | `true` | Rejette automatiquement la requête avec statut `expired` si aucun approbateur n'a statué avant expiration. |
+| `notify_channel` | `string` | `"none"` | Canal d'alerte pour les approbateurs (`"slack"`, `"teams"`, `"email"`, `"webhook"`, etc.). |
+| `notify_target` | `string` | `""` | Cible du canal (URL de webhook, nom de salon Slack `#ops-approvals`, ou liste d'emails). |
+| `allow_self_approval` | `boolean` | `false` | Interdit ou autorise l'agent ou l'utilisateur initiateur à approuver sa propre requête. |
+| `conditions` | `object` | `{}` | Règles métier conditionnelles (ex. seuils financiers `{"amount_gt": 10000}`). |
+
+### 7.4 Exemples complets de bundle de politiques
+
+#### Exemple YAML (`policy_bundle.yaml`)
+
+```yaml
+version: "1.0"
+precedence: global_locked
+
+global_policy:
+  auth_required: true
+  registry_only: true
+  allowed_schemes:
+    - https
+  allowed_domains:
+    - "*.acme.internal"
+    - "api.partner.com"
+  blocked_domains:
+    - "malicious.test"
+  allowed_methods:
+    - GET
+    - POST
+  blocked_methods:
+    - DELETE
+
+tool_policies:
+  execute_sepa_wire:
+    auth_required: true
+    hitl:
+      enabled: true
+      approvers:
+        - "treasury-lead@acme.corp"
+        - "risk-officer@acme.corp"
+      timeout_seconds: 600.0
+      auto_reject_on_timeout: true
+      notify_channel: slack
+      notify_target: "#treasury-approvals"
+      allow_self_approval: false
+
+  get_account_balance:
+    auth_required: true
+    hitl:
+      enabled: false
+```
+
+#### Exemple JSON équivalent (`policy_bundle.json`)
+
+```json
+{
+  "version": "1.0",
+  "precedence": "global_locked",
+  "global_policy": {
+    "auth_required": true,
+    "registry_only": true,
+    "allowed_schemes": ["https"],
+    "allowed_domains": ["*.acme.internal", "api.partner.com"],
+    "blocked_domains": ["malicious.test"],
+    "allowed_methods": ["GET", "POST"],
+    "blocked_methods": ["DELETE"]
+  },
+  "tool_policies": {
+    "execute_sepa_wire": {
+      "auth_required": true,
+      "hitl": {
+        "enabled": true,
+        "approvers": ["treasury-lead@acme.corp", "risk-officer@acme.corp"],
+        "timeout_seconds": 600.0,
+        "auto_reject_on_timeout": true,
+        "notify_channel": "slack",
+        "notify_target": "#treasury-approvals",
+        "allow_self_approval": false
+      }
+    },
+    "get_account_balance": {
+      "auth_required": true,
+      "hitl": {
+        "enabled": false
+      }
+    }
+  }
+}
+```
+
+---
+
+## 8. `decisions.json` / `decisions.yaml` — Fichier de décisions Human-in-the-Loop (HITL) en lot
+
+Ce fichier est utilisé par l'utilitaire en ligne de commande `secure-mcp-approvals decide --batch <fichier>` ainsi que par le client d'approbation Python (`ApprovalClient.decide_batch()`) pour valider ou rejeter en une seule transaction un lot de requêtes en attente.
+
+### 8.1 Structure du fichier de décisions
+
+La racine contient la clé **`decisions`**, associée à une liste d'objets de décision :
+
+| Clé par décision | Type | Requis | Valeurs acceptées | Description |
+| :--- | :--- | :---: | :--- | :--- |
+| `approval_id` | `string` | **Oui** | Identifiant valide | Identifiant unique de la demande d'approbation (ex. `"appr_01HXYZ..."`). |
+| `decision` | `string` | **Oui** | `"approve"`, `"reject"` | Décision humaine appliquée à la demande (accepte aussi `"approved"`, `"rejected"`). |
+| `comment` / `reason` | `string` | Non | `""` | Motif ou justification consigné dans l'historique d'audit. |
+| `reviewer` | `string` | Non | `"operator"` | Identifiant ou adresse email de l'opérateur humain ayant pris la décision. |
+
+### 8.2 Exemples de fichiers de décisions
+
+#### Exemple YAML (`decisions.yaml`)
+
+```yaml
+decisions:
+  - approval_id: "appr_01J8A4F129B8C"
+    decision: "approve"
+    reviewer: "alice@acme.corp"
+    comment: "Plafond de virement et bénéficiaire conformes au protocole."
+
+  - approval_id: "appr_01J8A4G882K19"
+    decision: "reject"
+    reviewer: "bob@acme.corp"
+    comment: "IBAN bénéficiaire non renseigné dans la base des tiers validés."
+```
+
+#### Exemple JSON équivalent (`decisions.json`)
+
+```json
+{
+  "decisions": [
+    {
+      "approval_id": "appr_01J8A4F129B8C",
+      "decision": "approve",
+      "reviewer": "alice@acme.corp",
+      "comment": "Plafond de virement et bénéficiaire conformes au protocole."
+    },
+    {
+      "approval_id": "appr_01J8A4G882K19",
+      "decision": "reject",
+      "reviewer": "bob@acme.corp",
+      "comment": "IBAN bénéficiaire non renseigné dans la base des tiers validés."
+    }
+  ]
+}
+```
+
+---
+
+## 9. Paramètres de déploiement Helm (`values.yaml` dans `secure-mcp-helm-charts`)
 
 Le chart Kubernetes officiel est maintenu dans le dépôt compagnon **`secure-mcp-helm-charts`** (sous `charts/secure-mcp/values.yaml`, validé par `charts/secure-mcp/values.schema.json`). Il suit des règles strictes de livraison des secrets et de chiffrement :
 

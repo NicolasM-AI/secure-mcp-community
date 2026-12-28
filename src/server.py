@@ -27,6 +27,11 @@ import urllib.parse
 import uuid
 
 try:
+    import yaml
+except ImportError:
+    yaml = None
+
+try:
     from mcp.server.fastmcp import FastMCP
 except ImportError:
     try:
@@ -264,6 +269,8 @@ def _build_tool_registry(
             source = "postgres"
         elif norm_src == "mongo":
             source = "mongodb"
+        elif norm_src in ("yaml", "yml", "file"):
+            source = "json"
         else:
             source = norm_src
 
@@ -274,7 +281,11 @@ def _build_tool_registry(
         else:
             default_candidates = [
                 os.path.join(os.getcwd(), "tools.json"),
+                os.path.join(os.getcwd(), "tools.yaml"),
+                os.path.join(os.getcwd(), "tools.yml"),
                 os.path.join(current_dir, "tools.json"),
+                os.path.join(current_dir, "tools.yaml"),
+                os.path.join(current_dir, "tools.yml"),
             ]
             existing_default = next((p for p in default_candidates if os.path.isfile(p)), None)
             if existing_default:
@@ -364,7 +375,20 @@ def load_server_config(
         config_path = os.path.abspath(os.fspath(server_config))
         base_dir = os.path.dirname(config_path)
         with open(config_path, "r", encoding="utf-8") as f:
-            raw_data = json.load(f)
+            content = f.read()
+        try:
+            if config_path.endswith((".yaml", ".yml")) and yaml is not None:
+                raw_data = yaml.safe_load(content)
+            else:
+                try:
+                    raw_data = json.loads(content)
+                except Exception:
+                    if yaml is not None:
+                        raw_data = yaml.safe_load(content)
+                    else:
+                        raise
+        except Exception as exc:
+            raise ValueError(f"Could not parse server configuration file '{config_path}': {exc}") from exc
     elif isinstance(server_config, dict):
         raw_data = dict(server_config)
     else:
@@ -1020,9 +1044,21 @@ def create_universal_mcp_server(
             gp_str = str(global_policy)
             if os.path.exists(gp_str):
                 with open(gp_str, "r", encoding="utf-8") as f:
-                    pol_store.set_global_policy(GlobalPolicy.from_dict(json.load(f)))
+                    content = f.read()
+                try:
+                    if gp_str.endswith((".yaml", ".yml")) and yaml is not None:
+                        parsed = yaml.safe_load(content)
+                    else:
+                        parsed = json.loads(content)
+                except Exception:
+                    parsed = yaml.safe_load(content) if yaml else json.loads(content)
+                pol_store.set_global_policy(GlobalPolicy.from_dict(parsed))
             else:
-                pol_store.set_global_policy(GlobalPolicy.from_dict(json.loads(gp_str)))
+                try:
+                    parsed = json.loads(gp_str)
+                except Exception:
+                    parsed = yaml.safe_load(gp_str) if yaml else json.loads(gp_str)
+                pol_store.set_global_policy(GlobalPolicy.from_dict(parsed))
     else:
         curr_gp = pol_store.get_global_policy()
         curr_gp.enabled = resolved_policy_enabled
@@ -1985,6 +2021,61 @@ def create_universal_mcp_server(
             tp = ToolPolicy.from_dict(body_json, tool_name=tool_name)
             pol_store.set_tool_policy(tp)
             return JSONResponse({"success": True, "policy": tp.to_dict()})
+
+        @server.custom_route("/policies/precedence", methods=["GET"], include_in_schema=False)
+        async def _get_policy_precedence(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            return JSONResponse(pol_mgr.get_precedence_config())
+
+        @server.custom_route("/policies/precedence", methods=["PUT"], include_in_schema=False)
+        async def _set_policy_precedence(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            try:
+                body_json = await request.json()
+            except Exception:
+                return JSONResponse({"error": "Invalid JSON request body.", "success": False}, status_code=400)
+            res = pol_mgr.configure_precedence(
+                tool_supersedes_global=body_json.get("tool_supersedes_global"),
+                override_strategy=body_json.get("override_strategy"),
+                allowed_override_fields=body_json.get("allowed_override_fields"),
+                locked_fields=body_json.get("locked_fields"),
+            )
+            return JSONResponse({"success": True, "precedence": res})
+
+        @server.custom_route("/policies/bundle", methods=["GET"], include_in_schema=False)
+        async def _get_policy_bundle(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            return JSONResponse(pol_store.export_to_dict())
+
+        @server.custom_route("/policies/apply", methods=["POST"], include_in_schema=False)
+        async def _apply_policy_bundle(request: Any) -> Any:
+            denied_resp = _verify_admin_key(request)
+            if denied_resp is not None:
+                return denied_resp
+            try:
+                content_type = request.headers.get("content-type", "")
+                if "yaml" in content_type:
+                    raw_body = (await request.body()).decode("utf-8")
+                    if yaml is None:
+                        return JSONResponse({"error": "PyYAML is not installed.", "success": False}, status_code=500)
+                    body_data = yaml.safe_load(raw_body)
+                else:
+                    body_data = await request.json()
+            except Exception as exc:
+                return JSONResponse({"error": f"Failed to parse policy bundle: {exc}", "success": False}, status_code=400)
+
+            overwrite = True
+            if request.query_params.get("overwrite", "").lower() in ("0", "false", "no"):
+                overwrite = False
+
+            imported = pol_store.import_from_dict(body_data, overwrite=overwrite)
+            return JSONResponse({"success": True, "imported": imported})
 
         @server.custom_route("/policies/tools/{tool_name}", methods=["DELETE"], include_in_schema=False)
         async def _delete_tool_policy(request: Any) -> Any:
@@ -3558,19 +3649,24 @@ def create_universal_mcp_server(
                 tool_p = pol_mgr.store.get_tool_policy(resolved_tool_name)
                 if not (tool_p and tool_p.require_hitl is False):
                     if not (eff_approval_id and pol_mgr.is_approved(eff_approval_id)):
-                        new_appr_id = f"appr_{uuid.uuid4().hex[:16]}"
-                        pol_mgr._pending_approvals[new_appr_id] = {
-                            "approval_id": new_appr_id,
-                            "tool_name": resolved_tool_name,
-                            "method": method,
-                            "url": resolved_http_url,
-                            "inputs": copy.deepcopy(merged_inputs),
-                            "headers": copy.deepcopy(tool_headers),
-                            "agent_id": eff_agent_id,
-                            "created_at": time.time(),
-                            "status": "pending_human_approval",
-                            "reason": "requireHITLHint",
-                        }
+                        hitl_cfg_val = None
+                        if tool_p and getattr(tool_p, "hitl_config", None):
+                            hitl_cfg_val = (
+                                tool_p.hitl_config.to_dict()
+                                if hasattr(tool_p.hitl_config, "to_dict")
+                                else tool_p.hitl_config
+                            )
+                        appr_record = pol_mgr.hitl_manager.create_approval_request(
+                            tool_name=resolved_tool_name,
+                            method=method,
+                            url=resolved_http_url,
+                            inputs=merged_inputs,
+                            headers=tool_headers,
+                            agent_id=eff_agent_id,
+                            reason="requireHITLHint",
+                            hitl_config=hitl_cfg_val,
+                        )
+                        new_appr_id = appr_record.approval_id
                         pol_res = PolicyEvaluationResult(
                             decision=PolicyDecision.REQUEST_VALIDATION,
                             allowed=False,

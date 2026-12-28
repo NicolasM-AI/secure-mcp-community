@@ -33,6 +33,11 @@ import os
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
+try:
+    import yaml
+except ImportError:
+    yaml = None
+
 logger = logging.getLogger("secure-mcp.frontend_auth_config")
 
 DEFAULT_SPECIAL_CHARACTERS = "!@#$%^&*()_+-=[]{}|;':\",.<>/?~`\\"
@@ -1403,7 +1408,7 @@ class ProviderAuthConfig:
         provider_id = str(norm.get("provider_id") or norm.get("id") or fallback_provider_id).strip()
         name = str(norm.get("name") or provider_id).strip()
 
-        raw_methods = norm.get("methods") or norm.get("auth_methods")
+        raw_methods = norm.get("methods") or norm.get("auth_methods") or norm.get("auth_method")
         if raw_methods is None:
             methods = [FrontendAuthMethod.OAUTH2, FrontendAuthMethod.ID_PASSWORD]
         elif isinstance(raw_methods, str):
@@ -1598,19 +1603,36 @@ class FrontendAuthConfigManager:
         self,
         config: Union[str, os.PathLike, Dict[str, Any]],
     ) -> "FrontendAuthConfigManager":
-        """Loads and normalizes a frontend authentication JSON file, JSON string, or dict."""
+        """Loads and normalizes a frontend authentication JSON/YAML file, JSON/YAML string, or dict."""
+        def _parse_content(content: str, source_label: str = "config") -> Dict[str, Any]:
+            if source_label.endswith((".yaml", ".yml")) and yaml is not None:
+                parsed = yaml.safe_load(content)
+            else:
+                try:
+                    parsed = json.loads(content)
+                except Exception:
+                    if yaml is not None:
+                        parsed = yaml.safe_load(content)
+                    else:
+                        raise
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Frontend authentication config must be an object/mapping (got {type(parsed).__name__}).")
+            return parsed
+
         if isinstance(config, os.PathLike):
             self.source_path = os.path.abspath(os.fspath(config))
             with open(self.source_path, "r", encoding="utf-8") as f:
-                raw_data = json.load(f)
+                raw_data = _parse_content(f.read(), self.source_path)
         elif isinstance(config, str):
             trimmed = config.strip()
             if trimmed.startswith("{"):
                 raw_data = json.loads(trimmed)
-            else:
+            elif os.path.exists(trimmed):
                 self.source_path = os.path.abspath(trimmed)
                 with open(self.source_path, "r", encoding="utf-8") as f:
-                    raw_data = json.load(f)
+                    raw_data = _parse_content(f.read(), self.source_path)
+            else:
+                raw_data = _parse_content(trimmed, "inline_string")
         elif isinstance(config, dict):
             raw_data = copy.deepcopy(config)
         else:
@@ -1659,7 +1681,17 @@ class FrontendAuthConfigManager:
         *,
         default_provider: Optional[str] = None,
     ) -> "FrontendAuthConfigManager":
-        """Loads a `FrontendAuthConfigManager` from a JSON file path."""
+        """Loads a `FrontendAuthConfigManager` from a JSON or YAML file path."""
+        return cls(config=os.fspath(path), default_provider=default_provider)
+
+    @classmethod
+    def from_file(
+        cls,
+        path: Union[str, os.PathLike],
+        *,
+        default_provider: Optional[str] = None,
+    ) -> "FrontendAuthConfigManager":
+        """Loads a `FrontendAuthConfigManager` from a JSON or YAML file path."""
         return cls(config=os.fspath(path), default_provider=default_provider)
 
     def register_provider(

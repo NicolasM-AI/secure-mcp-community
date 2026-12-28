@@ -4,6 +4,11 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 try:
+    import yaml
+except ImportError:
+    yaml = None
+
+try:
     from gateway_config_manager import GatewayConfigManager
 except ImportError:
     try:
@@ -225,16 +230,25 @@ SOURCE_ALIASES = {
     "pg": "postgres",
     "gcp_firestore": "firestore",
     "google_firestore": "firestore",
+    "yaml": "json",
+    "yml": "json",
+    "file": "json",
 }
 
 
 try:
-    from policy import PolicyStore
+    from policy_store import PolicyStore
 except ImportError:
     try:
-        from .policy import PolicyStore
+        from policy import PolicyStore
     except ImportError:
-        PolicyStore = None  # type: ignore[assignment,misc]
+        try:
+            from .policy_store import PolicyStore
+        except ImportError:
+            try:
+                from .policy import PolicyStore
+            except ImportError:
+                PolicyStore = None  # type: ignore[assignment,misc]
 
 class ToolRegistry:
     """Expose a list of API tools loaded from JSON, Redis, MongoDB/Firestore or PostgreSQL.
@@ -299,6 +313,18 @@ class ToolRegistry:
         return []
 
     def _load_json(self, o):
+        def _read_data_file(filepath: str) -> Any:
+            with open(filepath, "r", encoding="utf-8") as f:
+                content = f.read()
+            if filepath.endswith((".yaml", ".yml")) and yaml is not None:
+                return yaml.safe_load(content)
+            try:
+                return json.loads(content)
+            except Exception:
+                if yaml is not None:
+                    return yaml.safe_load(content)
+                raise
+
         path = o["path"]
         if os.path.isdir(path):
             tools = []
@@ -307,11 +333,10 @@ class ToolRegistry:
             for root, dirs, files in os.walk(path):
                 dirs.sort()
                 for fname in sorted(files):
-                    if not fname.endswith(".json"):
+                    if not fname.endswith((".json", ".yaml", ".yml")):
                         continue
                     fpath = os.path.join(root, fname)
-                    with open(fpath, "r", encoding="utf-8") as f:
-                        data = json.load(f)
+                    data = _read_data_file(fpath)
                     for tool in self._extract_tools_from_data(data):
                         name = tool.get("identity", {}).get("name")
                         if deduplicate and name:
@@ -321,8 +346,7 @@ class ToolRegistry:
                         tools.append(tool)
             return tools
 
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+        data = _read_data_file(path)
         return self._extract_tools_from_data(data)
 
     def _load_redis(self, o):

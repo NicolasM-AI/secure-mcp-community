@@ -16,9 +16,9 @@ A scalable **Model Context Protocol (MCP)** server that enables AI agents to **d
 - **Declarative Input Schema Controller (`schema_controller.py`)**: Optional, JSON-defined input validation on `call_api` and `call_from_config` (`call_api_from_config`) enforcing types (`text`, `list`, `object`, `int`, `real`) and value constraints (number ranges/thresholds/exclusions, text length/regex/edit distance/email/ISO-13616 IBAN/phone, list lengths & element types, and object `expected_keys`, `elem_type`, and `behaviour`).
 - **Observability Module & Multi-Platform Client (`observability.py`, `observability_client.py`)**: Records secret-redacted tool-call telemetry (`timestamp`, `http_request`, `ip`, `agent_id`, `organization_id`, `user_id`, `session_id`, `message_id`, `unique_tool_call_id`, `input_params`, `output_params`, `error_code`, `error_message`, `api_endpoint_message`, `own_behaviour`) and server health/failure telemetry (`memory`, `cpu`, `lead_time`, `throttling`, `rate_limiting`, `cache`, `database_failure`, `ping_issues`) into a **separate Redis/Valkey or in-memory database** (`ObservabilityDatabase`), with `ObservabilityClient` filtering (`session_id`, `user_id`, `org_id`, `tool_call_id`, `agent_id`, `date`, `query`) and exporters for **Kibana**, **Grafana** (`graphana`), **Elasticsearch** (`elastic_search`), **Splunk**, and **Arize Phoenix**.
 - **Multi-Provider Secret Manager (`SecretManager`)**: Unified secret lifecycle management across **Google Cloud Secret Manager** (`gcp`) and **HashiCorp Vault** (`vault` — KV v2 & KV v1 engines, Token / AppRole / Kubernetes auth, namespaces, versioned reads, and metadata labels).
-- **Flexible Configuration (`--server-config` / CLI / Env)**: Supply all server, OAuth2, and registry settings via CLI flags, a single `server_config.json` file, or environment variables—with predictable layered precedence.
-- **Python SDK & CLI Client (`SecureMCPClient`)**: Companion client SDK and terminal CLI (`secure-mcp-client`) to call any exposed `server.py` function over `streamable-http`, `sse`, or `stdio`.
-- **Policy Engine & Server-Side HITL (`policy.py` — `GlobalPolicy`, `ToolPolicy`, `PolicyManager`)**: Hierarchical policy framework evaluated before `call_api` and `call_from_config`, enforcing authentication, registry-only tool calling (blocking arbitrary external endpoints and inline configs), global `call_api` disabling, dynamic triggers, and server-side Human-in-the-Loop (`approval_required` / `approve_tool_call`) gating for sensitive/write operations.
+- **Flexible Configuration (`--server-config` / CLI / Env)**: Supply all server, OAuth2, and registry settings via CLI flags, a single `server_config.json` or `server_config.yaml` file, or environment variables—with predictable layered precedence. Every configuration across the server (`server_config`, `tools`, `gateway_config`, `frontend_auth_config`, `agent_onboarding_config`, policy bundles) natively supports both **JSON** and **YAML** (`.yaml`, `.yml`).
+- **Python SDK & CLI Client (`SecureMCPClient`)**: Companion client SDK and terminal CLI (`secure-mcp-client`) with unified `secure-mcp` CLI, `PolicyClient`, and `ApprovalClient` to call tools, manage policies, and approve gated actions over `streamable-http`, `sse`, or `stdio`.
+- **Policy Engine, Multi-Backend Store & Server-Side HITL (`policy.py`, `policy_store.py`, `hitl.py`, `policy_manager.py`)**: Hierarchical policy framework separated into data structures (`policy.py`), multi-backend persistence (`policy_store.py`), dedicated Human-in-the-Loop execution engine (`hitl.py`), and central coordination (`policy_manager.py`). Evaluated before `call_api` and `call_from_config`, enforcing authentication, registry-only tool calling, global `call_api` disabling, dynamic triggers, precedence rules (`global_locked`, `tool_preferred`, `most_restrictive`), and server-side Human-in-the-Loop (`approval_required` / `/approvals/*`) gating for sensitive operations.
 - **Strict SSRF Protection (`generic_proxy.py`)**: Built-in Server-Side Request Forgery prevention blocking private subnets (RFC 1918), loopback (`127.0.0.0/8`, `::1`), link-local / cloud metadata (`169.254.169.254`), 0.0.0.0, reserved IP blocks, and redirect attacks, with opt-in `--allow-internal-ips` and host allowlisting.
 - **Traffic Gateway & Config Manager (`GatewayConfigManager`, `MCPGateway`)**: Per-endpoint and per-tool **throttling**, **rate limiting**, and **idempotency** powered by `throttled-py` and an in-memory database (`InMemoryGatewayDatabase`), across 5 scopes (`endpoint`, `endpoint*user_id`, `endpoint*ip`, `endpoint*session_level`, and `endpoint*user_id*input_param` for write/action queries) with configurable `429` rejection or `wait_and_retry` queueing.
 
@@ -39,7 +39,10 @@ secure-mcp-community/
 │   ├── frontend_auth_config.py    # Config parser, workflow definitions, validated_id_types & password_policy
 │   ├── agent_onboarding.py        # AgentIdentity, AgentOnboardingPolicy & POST /agents/onboard validator
 │   ├── agent_permissioning.py     # AgentPermissioning, PermissionController & PermissionRequestHandler
-│   ├── policy.py                  # Policy framework (Policy, GlobalPolicy, ToolPolicy, PolicyBehavior, PolicyStore, PolicyManager, HITL approvals)
+│   ├── policy.py                  # Policy structures & models (Policy, GlobalPolicy, ToolPolicy, HITLConfig, PolicyBehavior, PolicyDecision)
+│   ├── policy_store.py            # Dedicated PolicyStore multi-backend persistence (memory, Redis/Valkey, Postgres, Mongo, Firestore, JSON/YAML bundles)
+│   ├── hitl.py                    # Dedicated Human-in-the-Loop execution engine (ApprovalRecord, ApprovalStatus, HITLManager)
+│   ├── policy_manager.py          # Central PolicyManager coordinating store, precedence, HITL gating & evaluation
 │   ├── schema_controller.py       # Declarative input validator (types, ranges, regex, IBAN MOD-97, email, phone, edit distance)
 │   ├── gateway_config_manager.py  # Throttling, rate-limiting & idempotency policy parser and scope merger
 │   ├── gateway.py                 # MCPGateway & InMemoryGatewayDatabase / Redis-Valkey rate-limit execution
@@ -54,6 +57,7 @@ secure-mcp-community/
 │   ├── test_gateway.py            # Unit & MCP integration tests for GatewayConfigManager and MCPGateway
 │   ├── test_observability.py      # Telemetry redaction, isolated DB & observability HTTP endpoint tests
 │   ├── test_policy.py             # Policy hierarchy, store, overrides, HITL approvals & registry-only tests
+│   ├── test_policy_store_and_client.py # Dedicated PolicyStore multi-backend & PolicyClient HTTP/direct store tests
 │   ├── test_schema_controller.py  # Declarative input schema validation tests
 │   ├── test_server.py             # End-to-end Streamable HTTP & stdio MCP server test suite
 │   ├── test_ssrf_protection.py    # SSRF protection, loopback/private/metadata blocking & redirect guard tests
@@ -123,27 +127,30 @@ PYTHONPATH=src .venv/bin/python src/server.py \
 - **Streamable HTTP endpoint**: `http://127.0.0.1:8000/mcp`
 - **SSE endpoint** (`--transport sse`): `http://127.0.0.1:8000/sse`
 
-### 3. Run Using a Single `server_config.json` File
+### 3. Run Using a Single `server_config.json` or `server_config.yaml` File
 
-Alternatively, pass all server options through a single JSON file via `--server-config` (`-f`) or `SERVER_CONFIG` (any explicit CLI flags override values from the JSON file):
+Alternatively, pass all server options through a single configuration file via `--server-config` (`-f`) or `SERVER_CONFIG` (any explicit CLI flags override values from the configuration file). Both **JSON** and **YAML** formats are natively supported:
 
-```json
-{
-  "client_id": "your-oauth-client-id",
-  "client_secret": "your-oauth-client-secret",
-  "token_url": "https://api.example.com/oauth2/token",
-  "api_base_url": "https://api.example.com",
-  "scope": "read write",
-  "mock_mode": false,
-  "registry_source": "json",
-  "tools_path": "../test_tool_library",
-  "transport": "streamable-http",
-  "host": "127.0.0.1",
-  "port": 8000
-}
+```yaml
+# server_config.yaml
+client_id: "your-oauth-client-id"
+client_secret: "your-oauth-client-secret"
+token_url: "https://api.example.com/oauth2/token"
+api_base_url: "https://api.example.com"
+scope: "read write"
+mock_mode: false
+registry_source: "json"
+tools_path: "../test_tool_library"
+transport: "streamable-http"
+host: "127.0.0.1"
+port: 8000
 ```
 
 ```bash
+# Launch with YAML config
+PYTHONPATH=src .venv/bin/python src/server.py --server-config ./server_config.yaml
+
+# Or launch with JSON config
 PYTHONPATH=src .venv/bin/python src/server.py --server-config ./server_config.json
 ```
 
@@ -691,6 +698,102 @@ client_secret = vault.get_secret(
 # 2. Module-level functions (respects SECRET_MANAGER_PROVIDER or explicit `provider=`)
 create_secret("api_token", payload="tok_v1", provider="vault")
 token = get_secret("api_token", version_id="1", provider="vault")
+```
+
+---
+
+## Policy Engine & Human-in-the-Loop (HITL) Execution
+
+Secure MCP implements a modular, enterprise-grade policy framework designed to prevent untrusted agent actions, enforce authentication boundaries, and require Human-in-the-Loop approvals for sensitive actions.
+
+### 1. Modular Subsystem Architecture
+
+The policy architecture is divided into four cleanly separated modules:
+
+```text
+┌────────────────────────────────────────────────────────────────────────┐
+│                          PolicyManager (src/policy_manager.py)         │
+│  Coordinates store persistence, precedence resolution & HITL gating     │
+└──────────────┬──────────────────────────────────────────┬──────────────┘
+               │                                          │
+               ▼                                          ▼
+┌───────────────────────────────┐          ┌─────────────────────────────┐
+│   PolicyStore Multi-Backend   │          │         HITLManager         │
+│     (src/policy_store.py)     │          │        (src/hitl.py)        │
+│                               │          │                             │
+│ • Memory (InMemoryPolicyStore)│          │ • Pending Approvals Queue   │
+│ • Redis / Valkey              │          │ • Approval / Rejection Log  │
+│ • PostgreSQL                  │          │ • Timeout Auto-Rejection    │
+│ • MongoDB                     │          │ • Batch Decision Processing │
+│ • Firestore                   │          │                             │
+│ • YAML / JSON Bundles         │          │                             │
+└───────────────────────────────┘          └─────────────────────────────┘
+               ▲
+               │ Structured Models
+┌──────────────┴────────────────┐
+│      Policy Definitions       │
+│        (src/policy.py)        │
+│ • Policy, GlobalPolicy        │
+│ • ToolPolicy, HITLConfig      │
+│ • Precedence / Behaviors      │
+└───────────────────────────────┘
+```
+
+1. **`src/policy.py`**: Declares immutable policy data models (`Policy`, `GlobalPolicy`, `ToolPolicy`, `HITLConfig`, `PolicyBehavior`, `PolicyDecision`).
+2. **`src/policy_store.py`**: Dedicated storage abstraction supporting in-memory, Redis/Valkey, PostgreSQL, MongoDB, and Firestore backends, plus import/export of policy bundles in YAML or JSON.
+3. **`src/hitl.py`**: Dedicated Human-in-the-Loop engine (`ApprovalRecord`, `ApprovalStatus`, `HITLManager`) managing approval lifecycles, context capture, and reviewer decisions.
+4. **`src/policy_manager.py`**: Central coordinator managing policy evaluation, supersede rules (`global_locked`, `tool_preferred`, `most_restrictive`), and intercepting tool executions with approval requirements.
+
+### 2. Policy Precedence & Superseding Strategies
+
+When both a `GlobalPolicy` and a tool-specific `ToolPolicy` apply to a request, `PolicyManager` evaluates them according to the configured precedence mode:
+- **`global_locked`**: Global security policies always override and take precedence over individual tool settings.
+- **`tool_preferred`**: Explicit tool policies override corresponding global policy defaults.
+- **`most_restrictive`**: Strict union—if either global policy or tool policy requires auth or HITL approval, the gate is enforced.
+
+### 3. Policy & Approval HTTP REST Endpoints
+
+The server exposes dedicated management endpoints:
+
+| Endpoint | Method | Description |
+|---|---|---|
+| `/policies` | `GET` | Retrieve the active policy state and current precedence strategy. |
+| `/policies/global` | `GET`, `POST` | Inspect or update the server-wide `GlobalPolicy`. |
+| `/policies/tools` | `GET` | Retrieve all registered tool-specific policies. |
+| `/policies/tools/{tool_name}` | `GET`, `POST`, `DELETE` | Inspect, set, or remove a policy for a specific tool. |
+| `/policies/precedence` | `GET`, `POST` | Inspect or update the precedence mode (`global_locked`, `tool_preferred`, `most_restrictive`). |
+| `/policies/bundle` | `GET` | Export the complete policy bundle. |
+| `/policies/apply` | `POST` | Apply a multi-policy bundle (accepts JSON or YAML). |
+| `/approvals` | `GET` | List approval requests (optional query param `?status=pending`). |
+| `/approvals/{approval_id}` | `GET` | Inspect approval request details, inputs, and context. |
+| `/approvals/{approval_id}/approve` | `POST` | Approve a gated tool execution (`{"comment": "...", "reviewer": "..."}`). |
+| `/approvals/{approval_id}/reject` | `POST` | Reject a gated tool execution (`{"reason": "...", "reviewer": "..."}`). |
+| `/approvals/batch` | `POST` | Process batch decisions from a YAML or JSON payload. |
+
+### 4. Policy Bundle Syntax (YAML / JSON)
+
+Policies can be declared in YAML or JSON and applied via the REST API or `secure-mcp-policies`:
+
+```yaml
+# policies.yaml
+version: "1.0"
+precedence: "tool_preferred"
+
+global_policy:
+  require_auth: true
+  registry_only: true
+  disable_call_api: false
+
+tool_policies:
+  execute_wire_transfer:
+    require_auth: true
+    approval_required: true
+    hitl:
+      approvers:
+        - "security_lead@corp"
+        - "compliance_officer"
+      timeout_seconds: 600
+      auto_reject_on_timeout: true
 ```
 
 ---
