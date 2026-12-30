@@ -373,6 +373,24 @@ class AgentOnboardingPolicy:
     admin_api_key_env: Optional[str] = None
 
     @property
+    def agent_registration(self) -> bool:
+        """Alias for `self.enforce_agent_permissions` (whether agent registration is required)."""
+        return self.enforce_agent_permissions
+
+    @agent_registration.setter
+    def agent_registration(self, value: bool) -> None:
+        self.enforce_agent_permissions = bool(value)
+
+    @property
+    def require_agent_registration(self) -> bool:
+        """Alias for `self.enforce_agent_permissions`."""
+        return self.enforce_agent_permissions
+
+    @require_agent_registration.setter
+    def require_agent_registration(self, value: bool) -> None:
+        self.enforce_agent_permissions = bool(value)
+
+    @property
     def resolved_admin_api_key(self) -> Optional[str]:
         if self.admin_api_key:
             return self.admin_api_key
@@ -542,8 +560,25 @@ class AgentOnboardingPolicy:
             raise ValueError(f"Unsupported onboarding policy config type: {type(raw)}")
 
         norm = {str(k).strip().lower().replace("-", "_"): v for k, v in data.items()}
-        # When an explicit policy file/dict is loaded, default `enforce_agent_permissions` to True
-        enforce_default = bool(norm.get("enforce_agent_permissions", True))
+        # When an explicit policy file/dict is loaded, check for explicit agent_registration / enforce_agent_permissions flags
+        enforce_val = None
+        for k in (
+            "agent_registration",
+            "require_agent_registration",
+            "agent_registration_required",
+            "enforce_agent_registration",
+            "enforce_agent_permissions",
+        ):
+            if k in norm and norm[k] is not None:
+                enforce_val = norm[k]
+                break
+        if enforce_val is not None:
+            if isinstance(enforce_val, str):
+                enforce_default = enforce_val.strip().lower() in ("true", "1", "yes", "on")
+            else:
+                enforce_default = bool(enforce_val)
+        else:
+            enforce_default = True
         return cls(
             allowed_providers=_str_list(norm.get("allowed_providers")),
             blocked_providers=_str_list(norm.get("blocked_providers")),
@@ -600,6 +635,7 @@ class AgentOnboardingPolicy:
             "auto_approve_permissions": self.auto_approve_permissions,
             "auto_approve_permission_requests": self.auto_approve_permission_requests,
             "enforce_agent_permissions": self.enforce_agent_permissions,
+            "agent_registration": self.enforce_agent_permissions,
             "require_agent_token": self.require_agent_token,
             "require_ip_match": self.require_ip_match,
             "protect_discovery_tools": self.protect_discovery_tools,

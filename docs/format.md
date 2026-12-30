@@ -48,7 +48,7 @@ Le chargeur (`ToolRegistry` / `extract_tools_from_source` / `config_loader.py`) 
    }
    ```
 2. **Tableau JSON direct** : `[ { "identity": { ... }, "connection": { ... } } ]`
-3. **Outil unique** : `{ "identity": { ... }, "connection": { ... } }`
+3. **Outil unique** : `{ "identity": { "name": "...", "tool_id": "..." }, "display_fields": ["tool_id", "name", "input"], "connection": { ... } }`
 4. **Répertoire de fichiers `.json`** : parcours récursif trié alphabétiquement de tous les `.json`, avec déduplication automatique par `identity.name` (`deduplicate: true`).
 
 ---
@@ -380,6 +380,9 @@ Les clés peuvent être placées **à plat à la racine** ou regroupées dans le
 | **`server.host`** / **`server.port`** | `string` / `int` | `HOST` / `PORT` | `"127.0.0.1"` / `8000` | Interface et port d'écoute HTTP/SSE. |
 | **`server.api_base_url`** | `string` | `API_BASE_URL` / `--api-base-url` | `"http://localhost"` | URL de base préfixée aux appels `call_api` utilisant un chemin relatif (`/v1/...`). |
 | **`server.schema_control_enabled`** | `boolean` | `SCHEMA_CONTROL_ENABLED` / `--schema-control` | `true` | Active/désactive globalement `SchemaController`. |
+| **`server.agent_registration`** (alias `require_agent_registration`) | `boolean` | `REQUIRE_AGENT_REGISTRATION` / `--agent-registration` | `null` | Active/désactive l'obligation d'onboarding et de validation d'un agent avant toute connexion à un endpoint. |
+| **`server.tool_display_fields`** | `string` ou `string[]` | `TOOL_DISPLAY_FIELDS` / `--tool-display-fields` | `null` | Liste des attributs d'un outil exposés aux agents (`"tool_id,name,description,input"`). Les secrets d'authentification sont strictement filtrés et jamais exposés. |
+| **`server.allow_partial_config`** | `boolean` | `ALLOW_PARTIAL_CONFIG` / `--partial-config` | `false` | Permet à `call_from_config` d'exécuter des configurations partielles en complétant automatiquement l'URL, la méthode et l'authentification depuis le registre. |
 | **`rate_limit_cache_url`** (alias `gateway_cache_url`, `cache_url`, `store_url`) | `string` | `RATE_LIMIT_CACHE_URL` / `--rate-limit-cache-url` | `"memory"` | Store du rate-limiting : `"memory"`, `"redis://..."`, `"rediss://..."`, `"valkey://..."`, `"valkeys://..."`, `"unix://..."`. |
 | **`observability.enabled`** | `boolean` | `OBSERVABILITY_ENABLED` / `--observability` | `true` | Active l'enregistrement des appels d'outils et métriques serveur. |
 | **`observability.redis_url`** (alias `store_url`, `cache_url`) | `string` | `OBSERVABILITY_REDIS_URL` / `--observability-redis-url` | mémoire dédiée | URL Redis/Valkey dédiée à la base d'observabilité. |
@@ -639,7 +642,7 @@ Chargé via `--agent-onboarding-config`, `AGENT_ONBOARDING_CONFIG` ou `server_co
 | `allowed_languages` | `string[]` | `[]` | Langages d'implémentation autorisés (ex. `["python", "typescript"]`). |
 | `allowed_ip_ranges` / `blocked_ip_ranges` | `string[]` | `[]` | Adresses IPv4/IPv6 ou plages CIDR (ex. `["10.0.0.0/8", "192.168.1.0/24"]`). |
 | `allowed_endpoints` / `disallowed_endpoints` | `string[]` | `[]` | Outils ou patterns d'endpoints que les agents ont le droit (ou l'interdiction) de demander à l'onboarding. |
-| `enforce_agent_permissions` | `boolean` | `true` *(avec fichier)* | Contrôle les permissions de l'agent sur chaque appel `call_api` / `call_from_config`. |
+| `enforce_agent_permissions` (alias `agent_registration`, `require_agent_registration`, `agent_registration_required`) | `boolean` | `true` *(avec fichier)* | Contrôle les permissions de l'agent sur chaque appel `call_api`, `call_from_config` et `call_from_tool_id`. Bloque les appels anonymes si activé. |
 | `require_agent_token` | `boolean` | `false` | Exige un `agent_token` valide (`agtok_...` via `X-Agent-Token` ou `agent_context`) sur chaque appel. |
 | `require_ip_match` | `boolean` | `false` | Vérifie que l'IP appelante correspond à `agent_ip_address` déclarée lors de l'onboarding. |
 | `auto_approve_permissions` (alias `auto_approve`) | `boolean` | `false` | Approuve immédiatement les `endpoints` demandés à l'onboarding sans validation administrateur manuelle. |

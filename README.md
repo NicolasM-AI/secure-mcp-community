@@ -6,14 +6,15 @@ A scalable **Model Context Protocol (MCP)** server that enables AI agents to **d
 
 ## Features
 
-- **Secret-Safe Tool Discovery (`list_tools`, `filter_tools`, `search_tools`)**: Exposes normalized tool metadata (`name`, `description`, `method`, `url`, `auth_method`, `input`, `output`, and MCP `annotations`) while keeping credentials server-side.
+- **Secret-Safe Tool Discovery (`list_tools`, `filter_tools`, `search_tools`)**: Exposes normalized tool metadata (`name`, `description`, `method`, `url`, `auth_method`, `input`, `output`, and MCP `annotations`) while keeping credentials server-side. Supports configurable field filtering (`tool_display_fields`, `display_fields`, `fields`) so operators can choose exactly what metadata an agent sees, with strict zero clear-text secret redaction.
+- **Tri-Modal Tool Execution (`call_api`, `call_from_config`, `call_from_tool_id`)**: Supports executing arbitrary endpoints via proxy (`call_api`), executing registered tools with full or partial configurations (`call_from_config` with automated backend hydration when `--allow-partial-config` is enabled), or executing tools purely by unique ID (`call_from_tool_id`), keeping internal endpoints, URLs, and secrets completely removed from the LLM context window.
 - **Multi-Backend Tool Registry (`ToolRegistry`)**: Load tool definitions at startup from a local **JSON** file or **directory of JSON files** (with automatic deduplication), **Redis**, **MongoDB**, **Google Cloud Firestore**, **PostgreSQL** (`jsonb` + optional `pgvector` semantic search), or **in-memory** dictionaries.
 - **Automatic MCP Annotations**: Derives `readOnlyHint`, `writeOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`, and `requireHITLHint` (Human-in-the-Loop) automatically from tool definitions.
 - **High-Performance Generic Proxy (`ProxyService`)**: Connection-pooled `httpx.AsyncClient` with HTTP/2 support, `{param}` / `{{param}}` path interpolation, parameter key mapping, and flexible authentication (`bearer`, `basic`, `custom` `X-API-Key`/`X-API-Secret`).
 - **Managed Backend OAuth2 Token Lifecycle (`backend_auth.py` — `OAuth2TokenManager` / `BackendAuthManager`)**: Server-side task-safe `client_credentials` token acquisition, in-memory caching with expiration buffer, automatic renewal on expiry or HTTP `401 Unauthorized` responses, and an offline `mock_mode` for local testing.
 - **Frontend Third-Party Authentication Facade (`frontend_auth.py`, `frontend_auth_config.py`)**: Configurable JSON-driven facade to connect to third-party authentication providers (e.g., a company's own auth server) via OAuth2 (`authorization_code` + PKCE `S256`, `client_credentials`, `refresh_token`, `device_code`), direct `id_password` login (with configurable `validated_id_types` like `email` & `phone` and `password_policy` enforcing length, capital/uppercase, lowercase, numbers, and special characters), and Bearer token introspection / `userinfo` verification when making MCP tool calls.
-- **Agent Onboarding & Granular Permissioning (`agent_onboarding.py`, `agent_permissioning.py`)**: Validates agent MCP access via `AgentOnboarding` (`POST /agents/onboard`) from structured `agent_identity` metadata, manages approval/add/remove/add-all/remove-all permissions via `AgentPermissioning`, enforces per-request authorization via `PermissionController`, and processes runtime permission requests via `PermissionRequestHandler`.
-- **Declarative Input Schema Controller (`schema_controller.py`)**: Optional, JSON-defined input validation on `call_api` and `call_from_config` (`call_api_from_config`) enforcing types (`text`, `list`, `object`, `int`, `real`) and value constraints (number ranges/thresholds/exclusions, text length/regex/edit distance/email/ISO-13616 IBAN/phone, list lengths & element types, and object `expected_keys`, `elem_type`, and `behaviour`).
+- **Agent Onboarding & Granular Permissioning (`agent_onboarding.py`, `agent_permissioning.py`)**: Validates agent MCP access via `AgentOnboarding` (`POST /agents/onboard`) from structured `agent_identity` metadata, manages approval/add/remove/add-all/remove-all permissions via `AgentPermissioning`, enforces per-request authorization via `PermissionController`, and features an explicit activation toggle (`agent_registration` / `--agent-registration`) to mandate onboarding before connecting to any upstream endpoints.
+- **Declarative Input Schema Controller (`schema_controller.py`)**: Optional, JSON-defined input validation on `call_api`, `call_from_config`, and `call_from_tool_id` enforcing types (`text`, `list`, `object`, `int`, `real`) and value constraints (number ranges/thresholds/exclusions, text length/regex/edit distance/email/ISO-13616 IBAN/phone, list lengths & element types, and object `expected_keys`, `elem_type`, and `behaviour`).
 - **Observability Module & Multi-Platform Client (`observability.py`, `observability_client.py`)**: Records secret-redacted tool-call telemetry (`timestamp`, `http_request`, `ip`, `agent_id`, `organization_id`, `user_id`, `session_id`, `message_id`, `unique_tool_call_id`, `input_params`, `output_params`, `error_code`, `error_message`, `api_endpoint_message`, `own_behaviour`) and server health/failure telemetry (`memory`, `cpu`, `lead_time`, `throttling`, `rate_limiting`, `cache`, `database_failure`, `ping_issues`) into a **separate Redis/Valkey or in-memory database** (`ObservabilityDatabase`), with `ObservabilityClient` filtering (`session_id`, `user_id`, `org_id`, `tool_call_id`, `agent_id`, `date`, `query`) and exporters for **Kibana**, **Grafana** (`graphana`), **Elasticsearch** (`elastic_search`), **Splunk**, and **Arize Phoenix**.
 - **Multi-Provider Secret Manager (`SecretManager`)**: Unified secret lifecycle management across **Google Cloud Secret Manager** (`gcp`) and **HashiCorp Vault** (`vault` — KV v2 & KV v1 engines, Token / AppRole / Kubernetes auth, namespaces, versioned reads, and metadata labels).
 - **Flexible Configuration (`--server-config` / CLI / Env)**: Supply all server, OAuth2, and registry settings via CLI flags, a single `server_config.json` or `server_config.yaml` file, or environment variables—with predictable layered precedence. Every configuration across the server (`server_config`, `tools`, `gateway_config`, `frontend_auth_config`, `agent_onboarding_config`, policy bundles) natively supports both **JSON** and **YAML** (`.yaml`, `.yml`).
@@ -215,11 +216,12 @@ Or simplify your client config using `--server-config`:
 
 | Tool | Description | Key Parameters |
 | :--- | :--- | :--- |
-| `list_tools` | Retrieve paginated tool definitions from the configured registry. | `limit` (`int`, optional), `offset` (`int`, default `0`) |
-| `filter_tools` | Filter tools by name, auth presence, required input parameters, or annotations. | `name`, `auth`, `params` (`list[str]`), `annotations` (`dict`), `limit`, `offset` |
-| `search_tools` | Search tools via text matching or `pgvector` semantic similarity (when Postgres + `embed_fn` are configured). | `query` (`str`), `limit` (`int`, default `10`) |
+| `list_tools` | Retrieve paginated tool definitions from the configured registry with configurable field filtering. | `limit` (`int`, optional), `offset` (`int`, default `0`), `fields` / `display_fields` (`list[str]`, optional) |
+| `filter_tools` | Filter tools by name, auth presence, required input parameters, or annotations with field masking. | `name`, `auth`, `params` (`list[str]`), `annotations` (`dict`), `fields` (`list[str]`), `limit`, `offset` |
+| `search_tools` | Search tools via text matching or `pgvector` semantic similarity with field masking. | `query` (`str`), `fields` (`list[str]`), `limit` (`int`, default `10`) |
 | `call_api` | Execute an HTTP request against any full URL or path relative to `api_base_url`. Automatically injects/renews OAuth2 Bearer tokens when configured, or uses explicit `auth_config`. | `method`, `url`, `headers`, `params`, `body`, `auth_config` (`{type, key, secret}`) |
-| `call_from_config` | Execute a tool by `tool_name` from the loaded `ToolRegistry` (keeping server-side API keys/tokens private) or from an inline/file/directory JSON config. | `config` (optional), `inputs` (`dict`), `tool_name` (`str`) |
+| `call_from_config` | Execute a tool from the loaded `ToolRegistry` or from a configuration object. Supports **partial configs** when `--allow-partial-config` is enabled (hydrating missing URL/method/auth from registry). | `config` (optional), `inputs` (`dict`), `tool_name` (`str`) |
+| `call_from_tool_id` | Execute a registered tool **purely by its unique `tool_id`** (or name) without sending any tool configuration over MCP, keeping backend schemas and credentials completely isolated. | `tool_id` (`str`), `input_params` (`dict`), `headers` (`dict`), `agent_id`, `user_id`, `session_id`, `message_id` |
 
 ---
 
@@ -254,6 +256,9 @@ Options are resolved in the following precedence order (highest to lowest):
 | `--gateway-config` | `GATEWAY_CONFIG` | `None` | Path to a separated JSON/YAML gateway config file (`defaults`, `tools`, `endpoints`) |
 | `--frontend-auth-config` | `FRONTEND_AUTH_CONFIG` | `None` | Path to a JSON frontend authentication config file (`methods`, `endpoints`, `workflow`, `validated_id_types`, `password_policy`) |
 | `--agent-onboarding-config` | `AGENT_ONBOARDING_CONFIG` | `None` | Path to a JSON agent onboarding & permissioning policy file |
+| `--agent-registration` / `--no-agent-registration` | `REQUIRE_AGENT_REGISTRATION` | `None` (auto) | Activate or deactivate mandatory agent onboarding registration prior to endpoint connections |
+| `--tool-display-fields` | `TOOL_DISPLAY_FIELDS` | `None` (safe defaults) | Comma-separated list or JSON array of tool config fields to expose to agents during discovery (`tool_id,name,description,input`) |
+| `--partial-config` / `--allow-partial-config` | `ALLOW_PARTIAL_CONFIG` | `false` | Allow `call_from_config` to execute using partial configs by hydrating missing endpoint details from registry |
 | `--schema-control` / `--no-schema-control` | `SCHEMA_CONTROL_ENABLED` | `true` | Enable or disable declarative input schema validation on `call_api` and `call_from_config` |
 | `--observability` / `--no-observability` | `OBSERVABILITY_ENABLED` | `true` | Enable or disable tool-call and server failure observability recording |
 | `--observability-redis-url` | `OBSERVABILITY_REDIS_URL` | `None` | Dedicated Redis or Valkey URL for the separate observability database (uses isolated in-memory store when unset) |
@@ -410,6 +415,61 @@ PYTHONPATH=src python3 src/tool_registry_client.py --backend redis list
 PYTHONPATH=src python3 src/tool_registry_client.py --backend mongo get get_client
 ```
 
+---
+
+## Security Architecture & Defense-in-Depth
+
+Secure MCP enforces a comprehensive **Zero-Trust Defense-in-Depth** architecture across the entire tool discovery and execution pipeline:
+
+```text
+MCP Client / Autonomous AI Agent
+   │  (mTLS, TLS 1.2+, Frontend Auth Bearer Token, X-Agent-Id / X-Agent-Token)
+   ▼
+[ 1. FrontendAuthFacade ]
+   │  Validates user session, OAuth2 PKCE/client_credentials, or password policy
+   ▼
+[ 2. PermissionController & Agent Registration Gate ]
+   │  ⚡ PRE-FLIGHT CHECK: Rejects anonymous/unregistered agents when agent_registration=True
+   │  Verifies agent identity, role, IP range, and per-tool permissions prior to endpoint connection
+   ▼
+[ 3. PolicyManager & Server-Side HITL ]
+   │  Evaluates GlobalPolicy & ToolPolicy; triggers Human-in-the-Loop approvals for sensitive ops
+   ▼
+[ 4. SchemaController ]
+   │  Enforces strict types, ranges, regex, IBAN MOD-97, email, phone BEFORE outbound network calls
+   ▼
+[ 5. MCPGateway ]
+   │  Applies throttling, rate-limiting (throttled-py), and idempotency across 5 scopes
+   ▼
+[ 6. ProxyService & BackendAuthManager ]
+   │  • Zero Clear-Text Secret Invariant: Resolves credentials via HashiCorp Vault / Google Secret Manager
+   │  • Strict SSRF Protection: Blocks private RFC 1918 subnets, loopback, cloud metadata (169.254.169.254)
+   │  • Safe Hydration: Hydrates URL/methods/headers for partial configs or call_from_tool_id
+   ▼
+[ 7. ObservabilityManager (Isolated Datastore) ]
+      Redacts all API keys, Authorization headers, and secrets before logging telemetry
+```
+
+### Key Security Invariants & Guarantees
+
+1. **Pre-Flight Agent Registration Enforcement (`agent_registration`)**:
+   - When enabled (`agent_registration=True`), any anonymous caller or unverified agent is blocked pre-flight (HTTP 403 `agent_not_onboarded`) before any network dispatch can occur on `call_api`, `call_from_config`, or `call_from_tool_id`.
+   - Discovery tools remain safely accessible for inspection (unless `protect_discovery_tools=True` is set), while all operational connections to backend systems require explicit onboarding and granted permissions.
+
+2. **Configurable Visibility & Guaranteed Zero Secret Leakage**:
+   - Operators can define exactly which fields of a tool schema are visible to the LLM agent via `tool_display_fields` (`--tool-display-fields`), per-tool `display_fields`, or request-level `fields`.
+   - Even if requested, internal credentials (`connection.api_key`, `connection.api_secret`, bearer tokens, passwords, authorization headers) are permanently scrubbed by `_format_tool_entry`, preventing prompt leakage or context poisoning.
+
+3. **Context Isolation via Partial Config Hydration & `call_from_tool_id`**:
+   - Autonomous agents no longer need to hold or transmit internal REST endpoint URLs, HTTP methods, or connection configurations in their context window.
+   - Using either `call_from_config` (with `allow_partial_config: true`) or the dedicated `call_from_tool_id` MCP tool, the server safely hydrates backend URLs and credentials from the trusted server-side `ToolRegistry`. This mitigates prompt injection attacks where a compromised model might attempt to manipulate upstream URLs or headers.
+
+4. **Multi-Layer Defense Posture**:
+   - **SSRF Prevention**: `ProxyService` blocks loopback, RFC 1918 private subnets, cloud metadata endpoints (`169.254.169.254`), and validates redirect targets.
+   - **Pre-Flight Input Schema Validation**: `SchemaController` validates types and constraint rules before any outbound request.
+   - **Gateway Throttling & Idempotency**: Rate limiting and write-action idempotency protect upstream services against denial-of-service or duplicate executions.
+   - **Isolated Observability**: Telemetry is recorded in a separate datastore with automatic secret redaction.
+
 ### Policy Framework, Server-Side HITL & SSRF Protection (`policy.py`, `generic_proxy.py`)
 
 Secure MCP implements a robust policy layer (`src/policy.py`) evaluated before any tool execution:
@@ -421,6 +481,14 @@ Secure MCP implements a robust policy layer (`src/policy.py`) evaluated before a
 - **Server-Side Human-in-the-Loop (HITL)**:
   - Tools carrying `requireHITLHint: true` or write/destructive operations pause execution and return an approval request payload (`{"status": "approval_required", "approval_id": "appr_...", "message": "..."}`).
   - Execution resumes only after an authorized human reviews and approves the request via `POST /approvals/approve` or the `approve_tool_call` endpoint.
+- **Agent Registration Pre-Flight Enforcement (`agent_registration`)**:
+  - Validates that an agent has registered and onboarded with valid credentials before connecting to upstream endpoints (`call_api`, `call_from_config`, `call_from_tool_id`). Can be enabled/disabled via `--agent-registration` / `--no-agent-registration` or `agent_registration: true/false`.
+- **Granular Tool Display Filtering & Zero Secret Leakage**:
+  - Administrators can configure exactly which fields of a tool configuration are visible to LLM agents using `tool_display_fields` (`--tool-display-fields`), per-tool `display_fields`, or request-level `fields`.
+  - Sensitive connection credentials (`api_key`, `api_secret`, bearer tokens, passwords, authorization headers) are permanently redacted and blocked on all discovery tools (`list_tools`, `filter_tools`, `search_tools`).
+- **Partial Configuration Hydration & `call_from_tool_id`**:
+  - When `--allow-partial-config` is enabled, agents can invoke `call_from_config` using truncated schemas; the server safely hydrates URL, method, and credentials from the registry.
+  - Alternatively, `call_from_tool_id` lets agents execute endpoints using only their registered ID and inputs—completely eliminating internal backend URLs and configuration schemas from the agent prompt.
 - **Registry-Only Enforcement**:
   - Disallows arbitrary, untracked HTTP requests. When enabled (`registry_only: true`), `call_api` is disabled or restricted exclusively to tools registered in the database, and `call_from_config` rejects inline ad-hoc configurations or local file references.
 - **Strict SSRF Protection**:
@@ -614,6 +682,12 @@ async with SecureMCPClient("http://127.0.0.1:8000/mcp") as client:
     fx_res = await client.call_from_config(
         tool_name="get_exchange_rate",
         inputs={"currency_date": "2026-11-24", "from": "EUR", "to": "USD"},
+    )
+
+    # Execute a registered tool purely by its tool_id (no config payload needed in prompt)
+    id_res = await client.call_from_tool_id(
+        tool_id="get_exchange_rate",
+        input_params={"currency_date": "2026-11-24", "from": "EUR", "to": "USD"},
     )
 
     # Execute an arbitrary API call through the proxy

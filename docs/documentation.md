@@ -12,6 +12,7 @@ This guide documents the complete operational lifecycle for **Secure MCP**:
 8. [Calling the MCP Server as an Authenticated Agent](#8-calling-the-mcp-server-as-an-authenticated-agent)
 9. [Querying & Exporting Observability](#9-querying--exporting-observability)
 10. [Policy Framework, Server-Side HITL & SSRF Protection](#10-policy-framework-server-side-hitl--ssrf-protection)
+    - [10.7 Granular Tool Visibility, Zero Secret Leakage & Safe Execution](#107-granular-tool-visibility-zero-secret-leakage--safe-execution)
 
 ---
 
@@ -283,8 +284,10 @@ Ensure Firestore is initialized in Native mode in your GCP project and grant `ro
 ### 3.2 Author Tool Definitions (`identity.tags`, `errors`, `schema_control`, & Gateway Policies)
 
 Create a `./tools` directory (or a single `tools.json` file). Each tool includes:
+- `identity.name` / `identity.tool_id`: Unique identifier for the tool (also supports root-level `tool_id`).
 - `identity.tags`: A `,`-separated string of tags (e.g. `"accounts,balance,read"`).
-- `errors`: Maps HTTP status codes (`"400"`, `"404"`, `"5xx"`), upstream business error codes (`"INSUFFICIENT_FUNDS"`), or `"default"` to human/agent-readable descriptions (supporting `{param}` interpolation) returned automatically by `execute` / `call_from_config`.
+- `display_fields`: Optional list of metadata fields to expose to agents during discovery (e.g. `["tool_id", "name", "description", "input"]`), ensuring sensitive operational details remain hidden.
+- `errors`: Maps HTTP status codes (`"400"`, `"404"`, `"5xx"`), upstream business error codes (`"INSUFFICIENT_FUNDS"`), or `"default"` to human/agent-readable descriptions (supporting `{param}` interpolation) returned automatically by `execute` / `call_from_config` / `call_from_tool_id`.
 - Optional `schema_control`, `throttling`, `rate_limiting`, and `idempotency` blocks.
 
 Save as `./tools/banking_tools.json`:
@@ -654,6 +657,9 @@ PYTHONPATH=src .venv/bin/python src/server.py \
   --observability-redis-url "${OBSERVABILITY_REDIS_URL}" \
   --frontend-auth-config ./frontend_auth_config.json \
   --agent-onboarding-config ./agent_onboarding_config.json \
+  --agent-registration \
+  --tool-display-fields "tool_id,name,description,input" \
+  --allow-partial-config \
   --transport streamable-http \
   --host 127.0.0.1 \
   --port 8000
@@ -916,6 +922,7 @@ Create `./agent_onboarding_config.json` to enforce which agent providers, organi
   "auto_approve_permissions": false,
   "auto_approve_permission_requests": false,
   "enforce_agent_permissions": true,
+  "agent_registration": true,
   "require_agent_token": true,
   "require_ip_match": false,
   "protect_discovery_tools": false,
@@ -1054,14 +1061,29 @@ async def run_agent_workflow() -> None:
     async with SecureMCPClient(f"{MCP_BASE_URL}/mcp", headers=headers) as agent_mcp:
         await agent_mcp.ping()
 
-        # Discover tools by comma-separated tags or semantic/text search
+        # Discover tools with selective field filtering (e.g., exposing only tool_id, name, input)
         read_tools = await agent_mcp.call_tool(
             "filter_tools",
-            {"tags": "accounts,balance", "annotations": {"readOnlyHint": True}},
+            {
+                "tags": "accounts,balance",
+                "annotations": {"readOnlyHint": True},
+                "fields": ["tool_id", "name", "description", "input"],
+            },
         )
         print("Matching tools:", [t["name"] for t in read_tools["tools"]])
 
-        # Execute a registered tool with gateway & observability context
+        # Option A: Execute a registered tool by tool_id directly (recommended - zero config exposure)
+        id_result = await agent_mcp.call_tool(
+            "call_from_tool_id",
+            {
+                "tool_id": "get_account_balance",
+                "input_params": {"accountId": "acc_001"},
+            },
+        )
+        if id_result.get("success"):
+            print("Balance (via tool_id):", id_result.get("data"))
+
+        # Option B: Execute a registered tool with gateway & observability context (via full or partial config)
         result = await agent_mcp.call_from_config(
             tool_name="get_account_balance",
             inputs={"accountId": "acc_001"},
@@ -1298,3 +1320,32 @@ When an agent invokes a tool that requires human approval (`requireHITLHint: tru
   - Forbidden DNS suffixes (`.internal`, `.local`, `.localhost`)
 - **HTTP Redirect Validation**: Redirect targets (`301`, `302`, `307`, `308`) are dynamically validated before following, preventing open redirect SSRF attacks.
 - **Configurable Opt-In**: In development or container-internal environments where local networking is required, pass `--allow-internal-ips` (or set `ALLOW_INTERNAL_IPS=true`). Specific trusted upstream hostnames can be whitelisted via `--allowed-hosts api.example.com,internal-service.corp`.
+
+---
+
+### 10.7 Granular Tool Visibility, Zero Secret Leakage & Safe Execution
+
+To defend against Prompt Injection, Context Poisoning, and unintentional data/secret exfiltration by autonomous LLM agents, Secure MCP provides strict controls over tool metadata exposure and execution:
+
+1. **Agent Registration Pre-Flight Enforcement (`agent_registration`)**:
+   - When `agent_registration` is active (`--agent-registration` or `agent_registration: true`), all endpoint execution routes (`call_api`, `call_from_config`, `call_from_tool_id`) require the caller to present a validated, onboarded `agent_id` with approved permissions before any connection or proxying occurs. Anonymous requests are blocked with HTTP 403 `agent_not_onboarded`.
+   - When deactivated (`--no-agent-registration` or `agent_registration: false`), open or direct proxying without prior registration is allowed.
+
+2. **Configurable Tool Display Filtering**:
+   - Operators can restrict which tool attributes are exposed across `list_tools`, `filter_tools`, and `search_tools`:
+     - **Server-level**: `--tool-display-fields="tool_id,name,description,input"` (or `tool_display_fields` in `server_config.json`).
+     - **Tool-level**: `"display_fields": ["tool_id", "name", "input"]` on individual tool definitions.
+     - **Request-level**: Agents can pass `"fields": ["tool_id", "name"]` to request only needed properties.
+
+3. **Guaranteed Zero Secret Leakage**:
+   - Even if requested in display fields, sensitive operational fields (`connection.api_key`, `connection.api_secret`, passwords, tokens, auth headers, and client secrets) are **unconditionally stripped** from discovery responses via `_format_tool_entry`.
+   - Upstream credentials remain strictly server-side inside `BackendAuthManager`, `SecretManager` (Vault/GCP), or the protected `ToolRegistry`.
+
+4. **Safe Partial Config Hydration (`allow_partial_config`)**:
+   - When `allow_partial_config: true` (or `--allow-partial-config`), agents need only supply high-level parameters and a `tool_id` / `name` to `call_from_config`.
+   - The server dynamically locates the registered tool and hydrates missing backend details (`url`, `method`, `headers`, and backend credentials) before executing the request.
+   - If disabled (`allow_partial_config: false`), incomplete configs are rejected with HTTP 400 `partial_config_disabled` to prevent configuration tampering.
+
+5. **Direct Tool Invocation by ID (`call_from_tool_id`)**:
+   - Provides a dedicated tool enabling execution purely by `tool_id` without transporting configuration objects back and forth across the LLM context window.
+   - Completely isolates internal endpoint topology and headers from model reasoning prompts.

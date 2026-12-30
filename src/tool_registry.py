@@ -297,8 +297,10 @@ class ToolRegistry:
 
     def _load_memory(self, o):
         tools = o.get("tools")
+        if tools is None:
+            tools = o.get("initial_tools")
         if tools is None and isinstance(o.get("options"), dict):
-            tools = o.get("options", {}).get("tools")
+            tools = o.get("options", {}).get("tools") or o.get("options", {}).get("initial_tools")
         return list(tools or [])
 
     @staticmethod
@@ -409,6 +411,14 @@ class ToolRegistry:
 
         tool["annotations"] = a
 
+        t_id = tool.get("tool_id") or tool.get("id") or ident.get("tool_id") or ident.get("id") or ident.get("name")
+        if t_id:
+            s_id = str(t_id).strip()
+            tool["tool_id"] = s_id
+            tool["id"] = s_id
+            ident["tool_id"] = s_id
+            ident["id"] = s_id
+
         if GatewayConfigManager is not None:
             GatewayConfigManager.normalize_tool_strategies(tool)
         else:
@@ -428,10 +438,29 @@ class ToolRegistry:
         return tool
 
     def get_tool(self, name: str) -> Optional[Dict[str, Any]]:
-        """Retrieves a single tool definition by identity.name (case-insensitive)."""
+        """Retrieves a single tool definition by identity.name or tool_id (case-insensitive)."""
         clean = str(name or "").strip().lower()
         if not clean:
             return None
+        for t in self.tools:
+            tname = (t.get("identity") or {}).get("name") or t.get("name")
+            if tname and str(tname).strip().lower() == clean:
+                return t
+        for t in self.tools:
+            tid = t.get("tool_id") or t.get("id") or (t.get("identity") or {}).get("tool_id") or (t.get("identity") or {}).get("id")
+            if tid and str(tid).strip().lower() == clean:
+                return t
+        return None
+
+    def get_tool_by_id(self, tool_id: str) -> Optional[Dict[str, Any]]:
+        """Retrieves a single tool definition by tool_id, id, or name (case-insensitive)."""
+        clean = str(tool_id or "").strip().lower()
+        if not clean:
+            return None
+        for t in self.tools:
+            tid = t.get("tool_id") or t.get("id") or (t.get("identity") or {}).get("tool_id") or (t.get("identity") or {}).get("id")
+            if tid and str(tid).strip().lower() == clean:
+                return t
         for t in self.tools:
             tname = (t.get("identity") or {}).get("name") or t.get("name")
             if tname and str(tname).strip().lower() == clean:

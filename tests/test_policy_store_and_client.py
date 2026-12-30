@@ -49,9 +49,12 @@ from policy import (
 try:
     from policy_client import PolicyClient
 except ImportError:
-    # If secure-mcp-client is not directly in sys.path yet, load from sibling
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "secure-mcp-client" / "src"))
-    from policy_client import PolicyClient
+    try:
+        # If secure-mcp-client is not directly in sys.path yet, load from sibling
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "secure-mcp-client" / "src"))
+        from policy_client import PolicyClient
+    except ImportError:
+        PolicyClient = None
 from policy_store import (
     PolicyStore,
     normalize_backend_name,
@@ -360,6 +363,8 @@ class TestPolicyClientRemoteHTTPServer(unittest.IsolatedAsyncioTestCase):
     """Tests `PolicyClient` over live HTTP / Streamable-HTTP server endpoints."""
 
     async def asyncSetUp(self) -> None:
+        if PolicyClient is None:
+            self.skipTest("secure-mcp-client is required for PolicyClient tests")
         self.admin_key = "admin_super_secret_test_key_999"
         self.port = _find_free_port()
         self.server_url = f"http://127.0.0.1:{self.port}"

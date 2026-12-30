@@ -307,6 +307,7 @@ class TestLiveStreamableHttpMCPServer(unittest.IsolatedAsyncioTestCase):
                     "search_tools",
                     "call_api",
                     "call_from_config",
+                    "call_from_tool_id",
                 },
             )
 
@@ -612,6 +613,7 @@ class TestLiveStreamableHttpMCPServer(unittest.IsolatedAsyncioTestCase):
                     "search_tools",
                     "call_api",
                     "call_from_config",
+                    "call_from_tool_id",
                 },
             )
 

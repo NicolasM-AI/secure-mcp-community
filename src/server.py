@@ -206,8 +206,40 @@ logging.basicConfig(
 logger = logging.getLogger("secure-mcp.server")
 
 
-def _format_tool_entry(tool: Dict[str, Any]) -> Dict[str, Any]:
-    """Formats a normalized registry tool into a secret-safe summary dictionary."""
+def _normalize_fields_list(val: Any) -> Optional[List[str]]:
+    """Normalizes string or iterable fields into a clean list of strings."""
+    if val is None:
+        return None
+    if isinstance(val, str):
+        parts = [s.strip() for s in val.split(",") if s.strip()]
+        return parts if parts else None
+    if isinstance(val, (list, tuple, set)):
+        parts = [str(s).strip() for s in val if str(s).strip()]
+        return parts if parts else None
+    return None
+
+
+FORBIDDEN_DISPLAY_FIELDS: Set[str] = {
+    "api_key",
+    "api_secret",
+    "client_secret",
+    "password",
+    "token",
+    "access_token",
+    "secret",
+}
+
+
+def _format_tool_entry(
+    tool: Dict[str, Any],
+    fields: Optional[Union[List[str], Set[str], str]] = None,
+    allowed_display_fields: Optional[Union[List[str], Set[str], str]] = None,
+) -> Dict[str, Any]:
+    """
+    Formats a normalized registry tool into a secret-safe summary dictionary.
+    Optionally filters the returned fields according to request-level `fields`,
+    tool-level `display_fields`, or server-level `allowed_display_fields`.
+    """
     ident = tool.get("identity", {})
     conn = tool.get("connection", {})
     data = tool.get("data", {})
@@ -220,8 +252,19 @@ def _format_tool_entry(tool: Dict[str, Any]) -> Dict[str, Any]:
         or ("token" if auth_info["mechanism"] == "token" else ("api_secret" if has_secret_auth else "none"))
     )
 
+    t_id = (
+        tool.get("tool_id")
+        or tool.get("id")
+        or ident.get("tool_id")
+        or ident.get("id")
+        or ident.get("name")
+        or ""
+    )
+
     entry: Dict[str, Any] = {
         "name": ident.get("name", ""),
+        "tool_id": str(t_id),
+        "id": str(t_id),
         "description": ident.get("description", ""),
         "tags": normalize_tags(ident.get("tags", "")),
         "method": conn.get("method", "GET").upper(),
@@ -249,7 +292,66 @@ def _format_tool_entry(tool: Dict[str, Any]) -> Dict[str, Any]:
         entry["idempotency"] = tool["idempotency"]
     if "schema_control" in tool:
         entry["schema_control"] = tool["schema_control"]
-    return entry
+
+    # Determine effective display fields: request fields > tool display_fields > server allowed_display_fields
+    req_fields = _normalize_fields_list(fields)
+    tool_fields = _normalize_fields_list(
+        tool.get("display_fields")
+        or tool.get("tool_display_fields")
+        or ident.get("display_fields")
+        or ident.get("tool_display_fields")
+    )
+    srv_fields = _normalize_fields_list(allowed_display_fields)
+
+    active_fields: Optional[List[str]] = None
+    if req_fields is not None:
+        active_fields = req_fields
+    elif tool_fields is not None:
+        active_fields = tool_fields
+    elif srv_fields is not None:
+        active_fields = srv_fields
+
+    if not active_fields:
+        return entry
+
+    active_lower = {f.lower() for f in active_fields if f.lower() not in FORBIDDEN_DISPLAY_FIELDS}
+    filtered: Dict[str, Any] = {}
+
+    # Check for block-level projections (e.g. 'identity', 'connection', 'data')
+    if "identity" in active_lower:
+        filtered["identity"] = {
+            "name": ident.get("name", ""),
+            "tool_id": str(t_id),
+            "id": str(t_id),
+            "description": ident.get("description", ""),
+            "tags": normalize_tags(ident.get("tags", "")),
+        }
+    if "connection" in active_lower:
+        filtered["connection"] = {
+            "method": conn.get("method", "GET").upper(),
+            "url": conn.get("url", ""),
+            "auth_method": auth_method,
+        }
+        if conn.get("headers"):
+            filtered["connection"]["headers"] = conn["headers"]
+    if "data" in active_lower:
+        filtered["data"] = {
+            "input": data.get("input", {}),
+            "output": data.get("output", {}),
+            "errors": entry.get("errors", {}),
+        }
+
+    # Flat key projections
+    for k, v in entry.items():
+        if k.lower() in active_lower:
+            filtered[k] = v
+
+    if "params" in active_lower and "input" not in filtered:
+        filtered["params"] = data.get("input", {})
+    if "mapping" in active_lower and "mapping" in data:
+        filtered["mapping"] = data["mapping"]
+
+    return filtered
 
 
 def _build_tool_registry(
@@ -413,7 +515,7 @@ def load_server_config(
     elif isinstance(raw_sm, str):
         merged["secret_manager_provider"] = raw_sm
 
-    for section_key in ("oauth", "auth", "backend_auth", "registry", "server"):
+    for section_key in ("oauth", "auth", "backend_auth", "registry", "server", "agent"):
         section = raw_data.get(section_key)
         if isinstance(section, dict):
             for k, v in section.items():
@@ -422,7 +524,7 @@ def load_server_config(
     for k, v in raw_data.items():
         norm_key = str(k).replace("-", "_")
         if (
-            norm_key in ("oauth", "auth", "backend_auth", "registry", "server", "secret_manager")
+            norm_key in ("oauth", "auth", "backend_auth", "registry", "server", "secret_manager", "agent")
             and isinstance(v, dict)
         ):
             continue
@@ -841,6 +943,9 @@ def create_universal_mcp_server(
     tls_keyfile: Optional[str] = None,
     tls_ca_certs: Optional[str] = None,
     tls_client_auth: Optional[bool] = None,
+    agent_registration: Optional[bool] = None,
+    tool_display_fields: Optional[Union[List[str], Set[str], str]] = None,
+    allow_partial_config: Optional[bool] = None,
 ) -> Any:
     """
     Creates and configures a FastMCP / MCPServer instance to wrap any API.
@@ -1308,6 +1413,86 @@ def create_universal_mcp_server(
     permission_controller = onboarding_mgr.permission_controller
     permission_request_handler = onboarding_mgr.permission_request_handler
 
+    raw_reg = (
+        agent_registration
+        if agent_registration is not None
+        else (
+            cfg.get("agent_registration")
+            if "agent_registration" in cfg
+            else (
+                cfg.get("require_agent_registration")
+                if "require_agent_registration" in cfg
+                else (
+                    cfg.get("enforce_agent_registration")
+                    if "enforce_agent_registration" in cfg
+                    else (
+                        cfg.get("enforce_agent_permissions")
+                        if "enforce_agent_permissions" in cfg
+                        else (
+                            os.getenv("AGENT_REGISTRATION")
+                            or os.getenv("REQUIRE_AGENT_REGISTRATION")
+                            or os.getenv("ENFORCE_AGENT_PERMISSIONS")
+                        )
+                    )
+                )
+            )
+        )
+    )
+    resolved_agent_registration: Optional[bool] = (
+        _parse_bool(raw_reg) if raw_reg is not None else None
+    )
+    if resolved_agent_registration is not None:
+        onboarding_mgr.policy.enforce_agent_permissions = resolved_agent_registration
+        permission_controller.enforce_for_all_requests = resolved_agent_registration
+
+    raw_display_fields = (
+        tool_display_fields
+        if tool_display_fields is not None
+        else (
+            cfg.get("tool_display_fields")
+            if "tool_display_fields" in cfg
+            else (
+                cfg.get("display_fields")
+                if "display_fields" in cfg
+                else (
+                    cfg.get("tool_fields")
+                    if "tool_fields" in cfg
+                    else (
+                        os.getenv("TOOL_DISPLAY_FIELDS")
+                        or os.getenv("DISPLAY_FIELDS")
+                    )
+                )
+            )
+        )
+    )
+    resolved_tool_display_fields = (
+        _normalize_fields_list(raw_display_fields) if raw_display_fields else None
+    )
+
+    raw_partial = (
+        allow_partial_config
+        if allow_partial_config is not None
+        else (
+            cfg.get("allow_partial_config")
+            if "allow_partial_config" in cfg
+            else (
+                cfg.get("partial_config")
+                if "partial_config" in cfg
+                else (
+                    cfg.get("partial_config_enabled")
+                    if "partial_config_enabled" in cfg
+                    else (
+                        os.getenv("ALLOW_PARTIAL_CONFIG")
+                        or os.getenv("PARTIAL_CONFIG")
+                    )
+                )
+            )
+        )
+    )
+    resolved_allow_partial_config: bool = (
+        _parse_bool(raw_partial) if raw_partial is not None else True
+    )
+
     def _extract_agent_credentials(
         agent_context: Optional[Dict[str, Any]] = None,
         gateway_context: Optional[Dict[str, Any]] = None,
@@ -1357,6 +1542,8 @@ def create_universal_mcp_server(
         err_dict.setdefault("data", None)
         err_dict.setdefault("result", None)
         err_dict.setdefault("headers", {})
+        if "error_code" not in err_dict and err_dict.get("reason"):
+            err_dict["error_code"] = err_dict["reason"]
         return err_dict
 
     # Separate Observability Manager & Database (in-memory or dedicated Redis/Valkey)
@@ -2438,6 +2625,8 @@ def create_universal_mcp_server(
     async def list_tools(
         limit: Optional[int] = None,
         offset: int = 0,
+        fields: Optional[Union[List[str], str]] = None,
+        display_fields: Optional[Union[List[str], str]] = None,
         frontend_auth: Optional[Dict[str, Any]] = None,
         agent_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -2445,6 +2634,8 @@ def create_universal_mcp_server(
         Args:
             limit: Maximum number of tools to return (None returns all).
             offset: Starting index for pagination (default: 0).
+            fields: Optional list or comma-separated string of fields to project/display.
+            display_fields: Alias for fields to project/display.
             frontend_auth: Optional third-party frontend authentication credentials/session.
             agent_context: Optional dict with 'agent_id' and 'agent_token' for onboarded agent checks.
         """
@@ -2510,8 +2701,16 @@ def create_universal_mcp_server(
                 agent_id=aid,
             )
             raise
+        effective_fields = fields if fields is not None else display_fields
         out = {
-            "tools": [_format_tool_entry(t) for t in raw.get("tools", [])],
+            "tools": [
+                _format_tool_entry(
+                    t,
+                    fields=effective_fields,
+                    allowed_display_fields=resolved_tool_display_fields,
+                )
+                for t in raw.get("tools", [])
+            ],
             "total": raw.get("total", 0),
             "offset": raw.get("offset", offset),
         }
@@ -2548,6 +2747,8 @@ def create_universal_mcp_server(
         tags: Optional[Union[str, List[str]]] = None,
         limit: Optional[int] = None,
         offset: int = 0,
+        fields: Optional[Union[List[str], str]] = None,
+        display_fields: Optional[Union[List[str], str]] = None,
         frontend_auth: Optional[Dict[str, Any]] = None,
         agent_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -2560,6 +2761,8 @@ def create_universal_mcp_server(
             tags: Optional comma-separated string or list of tags that must appear in identity.tags.
             limit: Maximum number of matching tools to return.
             offset: Starting index for pagination (default: 0).
+            fields: Optional list or comma-separated string of fields to project/display.
+            display_fields: Alias for fields to project/display.
             frontend_auth: Optional third-party frontend authentication credentials/session.
             agent_context: Optional dict with 'agent_id' and 'agent_token' for onboarded agent checks.
         """
@@ -2642,8 +2845,16 @@ def create_universal_mcp_server(
                 agent_id=aid,
             )
             raise
+        effective_fields = fields if fields is not None else display_fields
         out = {
-            "tools": [_format_tool_entry(t) for t in raw.get("tools", [])],
+            "tools": [
+                _format_tool_entry(
+                    t,
+                    fields=effective_fields,
+                    allowed_display_fields=resolved_tool_display_fields,
+                )
+                for t in raw.get("tools", [])
+            ],
             "total": raw.get("total", 0),
             "offset": raw.get("offset", offset),
         }
@@ -2685,6 +2896,8 @@ def create_universal_mcp_server(
         version: Optional[str] = None,
         block: Optional[str] = None,
         blocks: Optional[List[str]] = None,
+        fields: Optional[Union[List[str], str]] = None,
+        display_fields: Optional[Union[List[str], str]] = None,
         frontend_auth: Optional[Dict[str, Any]] = None,
         agent_context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -2797,10 +3010,18 @@ def create_universal_mcp_server(
                 agent_id=aid,
             )
             raise
-        if block or blocks:
-            formatted = raw.get("tools", [])
+        effective_fields = fields if fields is not None else display_fields
+        if effective_fields or resolved_tool_display_fields or not (block or blocks):
+            formatted = [
+                _format_tool_entry(
+                    t,
+                    fields=effective_fields or (block or blocks),
+                    allowed_display_fields=resolved_tool_display_fields,
+                )
+                for t in raw.get("tools", [])
+            ]
         else:
-            formatted = [_format_tool_entry(t) for t in raw.get("tools", [])]
+            formatted = raw.get("tools", [])
         out = {
             "tools": formatted,
             "total": raw.get("total", len(formatted)),
@@ -3321,6 +3542,126 @@ def create_universal_mcp_server(
             ):
                 is_file_cfg = True
 
+        # Check if config is a partial tool configuration (e.g. referencing a tool by ID/name without connection URL)
+        is_partial_config = False
+        candidate_partial_tool: Optional[Dict[str, Any]] = None
+        if is_inline_cfg or is_file_cfg:
+            try:
+                parsed_check = parse_config(config)
+                if isinstance(parsed_check, dict):
+                    if "tools" in parsed_check and isinstance(parsed_check["tools"], list) and parsed_check["tools"]:
+                        cand = parsed_check["tools"][0]
+                    else:
+                        cand = parsed_check
+                    if isinstance(cand, dict):
+                        cand_url = (cand.get("connection") or {}).get("url")
+                        if not cand_url:
+                            is_partial_config = True
+                            candidate_partial_tool = cand
+            except Exception:
+                pass
+
+        if is_partial_config:
+            if not resolved_allow_partial_config:
+                err_out = {
+                    "status_code": 400,
+                    "http_code": 400,
+                    "error": (
+                        "Execution from partial tool configuration is disabled. "
+                        "A complete tool configuration including connection URL is required."
+                    ),
+                    "error_code": "partial_config_disabled",
+                    "data": None,
+                    "result": None,
+                    "headers": {},
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name=tool_name or "call_from_config",
+                    http_method="MCP",
+                    http_url="mcp://tools/call_from_config",
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=dict(inputs or {}),
+                    output_params=err_out,
+                    status_code=400,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="partial_config_disabled",
+                    error_message=err_out["error"],
+                    own_behaviour={"decision": "refused_partial_config_disabled"},
+                )
+                return err_out
+
+            candidate_key = (
+                (candidate_partial_tool.get("tool_id") if candidate_partial_tool else None)
+                or (candidate_partial_tool.get("id") if candidate_partial_tool else None)
+                or (candidate_partial_tool.get("tool_name") if candidate_partial_tool else None)
+                or (candidate_partial_tool.get("name") if candidate_partial_tool else None)
+                or ((candidate_partial_tool.get("identity") or {}).get("tool_id") if candidate_partial_tool else None)
+                or ((candidate_partial_tool.get("identity") or {}).get("id") if candidate_partial_tool else None)
+                or ((candidate_partial_tool.get("identity") or {}).get("name") if candidate_partial_tool else None)
+                or tool_name
+            )
+            base_tool = None
+            if candidate_key:
+                if hasattr(tool_registry, "get_tool_by_id"):
+                    base_tool = tool_registry.get_tool_by_id(candidate_key)
+                if not base_tool and hasattr(tool_registry, "get_tool"):
+                    base_tool = tool_registry.get_tool(candidate_key)
+
+            if not base_tool:
+                err_out = {
+                    "status_code": 404,
+                    "http_code": 404,
+                    "error": f"Tool '{candidate_key or 'unknown'}' not found in registry to complete partial configuration.",
+                    "error_code": "tool_not_found",
+                    "data": None,
+                    "result": None,
+                    "headers": {},
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name=tool_name or str(candidate_key or "call_from_config"),
+                    http_method="MCP",
+                    http_url="mcp://tools/call_from_config",
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=dict(inputs or {}),
+                    output_params=err_out,
+                    status_code=404,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="tool_not_found",
+                    error_message=err_out["error"],
+                    own_behaviour={"decision": "refused_tool_not_found"},
+                )
+                return err_out
+
+            import copy
+            hydrated = copy.deepcopy(base_tool)
+            if candidate_partial_tool and "connection" in candidate_partial_tool and isinstance(candidate_partial_tool["connection"], dict):
+                if "headers" in candidate_partial_tool["connection"] and isinstance(candidate_partial_tool["connection"]["headers"], dict):
+                    hydrated.setdefault("connection", {}).setdefault("headers", {}).update(
+                        candidate_partial_tool["connection"]["headers"]
+                    )
+            if candidate_partial_tool and "inputs" in candidate_partial_tool and isinstance(candidate_partial_tool["inputs"], dict):
+                inputs = {**candidate_partial_tool["inputs"], **(inputs or {})}
+
+            config = hydrated
+            is_inline_cfg = False
+            is_file_cfg = False
+
         if resolved_policy_enabled and pol_mgr is not None:
             global_pol = pol_mgr.store.get_global_policy()
             if global_pol.registry_only and (is_inline_cfg or is_file_cfg):
@@ -3439,6 +3780,114 @@ def create_universal_mcp_server(
         method = str(conn.get("method", "GET")).upper()
         url_template = str(conn.get("url", ""))
         tool_headers = dict(conn.get("headers") or {})
+
+        if not url_template:
+            if not resolved_allow_partial_config:
+                err_out = {
+                    "status_code": 400,
+                    "http_code": 400,
+                    "error": (
+                        "Execution from partial tool configuration is disabled. "
+                        "A complete tool configuration including connection URL is required."
+                    ),
+                    "error_code": "partial_config_disabled",
+                    "data": None,
+                    "result": None,
+                    "headers": {},
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name=tool_name or resolved_tool_name or "call_from_config",
+                    http_method="MCP",
+                    http_url="mcp://tools/call_from_config",
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=dict(inputs or {}),
+                    output_params=err_out,
+                    status_code=400,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="partial_config_disabled",
+                    error_message=err_out["error"],
+                    own_behaviour={"decision": "refused_partial_config_disabled"},
+                )
+                return err_out
+
+            candidate_key = (
+                resolved_tool_def.get("tool_id")
+                or resolved_tool_def.get("id")
+                or resolved_tool_def.get("tool_name")
+                or resolved_tool_def.get("name")
+                or ident.get("tool_id")
+                or ident.get("id")
+                or ident.get("name")
+                or resolved_tool_name
+                or tool_name
+            )
+            base_tool = None
+            if candidate_key:
+                if hasattr(tool_registry, "get_tool_by_id"):
+                    base_tool = tool_registry.get_tool_by_id(candidate_key)
+                if not base_tool and hasattr(tool_registry, "get_tool"):
+                    base_tool = tool_registry.get_tool(candidate_key)
+
+            if not base_tool:
+                err_out = {
+                    "status_code": 404,
+                    "http_code": 404,
+                    "error": f"Tool '{candidate_key or 'unknown'}' not found in registry to complete partial configuration.",
+                    "error_code": "tool_not_found",
+                    "data": None,
+                    "result": None,
+                    "headers": {},
+                    "success": False,
+                }
+                obs_mgr.record_tool_call(
+                    tool_name=tool_name or str(candidate_key or "call_from_config"),
+                    http_method="MCP",
+                    http_url="mcp://tools/call_from_config",
+                    ip=explicit_ip or aip_pre,
+                    agent_id=explicit_agent_id or aid_pre,
+                    organization_id=obs_org,
+                    user_id=explicit_user_id,
+                    session_id=explicit_session_id,
+                    message_id=obs_msg_id,
+                    unique_tool_call_id=obs_tc_id,
+                    input_params=dict(inputs or {}),
+                    output_params=err_out,
+                    status_code=404,
+                    success=False,
+                    lead_time_ms=(time.perf_counter() - t0) * 1000.0,
+                    error_code="tool_not_found",
+                    error_message=err_out["error"],
+                    own_behaviour={"decision": "refused_tool_not_found"},
+                )
+                return err_out
+
+            import copy
+            hydrated = copy.deepcopy(base_tool)
+            if "connection" in resolved_tool_def and isinstance(resolved_tool_def["connection"], dict):
+                if "headers" in resolved_tool_def["connection"] and isinstance(resolved_tool_def["connection"]["headers"], dict):
+                    hydrated.setdefault("connection", {}).setdefault("headers", {}).update(
+                        resolved_tool_def["connection"]["headers"]
+                    )
+            if "inputs" in resolved_tool_def and isinstance(resolved_tool_def["inputs"], dict):
+                inputs = {**resolved_tool_def["inputs"], **(inputs or {})}
+
+            resolved_tool_def = hydrated
+            effective_config = hydrated
+            ident = resolved_tool_def.get("identity", {})
+            conn = resolved_tool_def.get("connection", {})
+            data_block = resolved_tool_def.get("data", {})
+            resolved_tool_name = ident.get("name") or str(candidate_key)
+            method = str(conn.get("method", "GET")).upper()
+            url_template = str(conn.get("url", ""))
+            tool_headers = dict(conn.get("headers") or {})
 
         fe_session: Optional[AuthSession] = None
         if fe_auth_facade is not None:
@@ -3897,10 +4346,147 @@ def create_universal_mcp_server(
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Synchronous helper for execute_from_config."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop and loop.is_running():
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(
+                    asyncio.run,
+                    execute_from_config(config=config, inputs=inputs, tool_name=tool_name, **kwargs),
+                ).result()
         return asyncio.run(execute_from_config(config=config, inputs=inputs, tool_name=tool_name, **kwargs))
 
     call_from_config_sync = execute_from_config_sync
     call_api_from_config_sync = execute_from_config_sync
+
+    async def call_from_tool_id(
+        tool_id: str,
+        inputs: Optional[Dict[str, Any]] = None,
+        gateway_context: Optional[Dict[str, Any]] = None,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+        schema_control: Optional[Union[bool, Dict[str, Any]]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """
+        Executes an API tool by looking up its tool_id or name in the server's ToolRegistry.
+
+        Args:
+            tool_id: Identifier or name of the tool in the ToolRegistry.
+            inputs: Optional dictionary of input parameters for the tool.
+            gateway_context: Optional dict with 'user_id', 'ip'/'client_ip', 'session_id',
+                and/or 'idempotency_key' for gateway policy evaluation.
+            frontend_auth: Optional dict supplying third-party authentication credentials,
+                OAuth2 parameters, Bearer token, or `session_id`.
+            agent_context: Optional dict with 'agent_id' and 'agent_token' for checking
+                agent onboarding and permissions via PermissionController.
+            schema_control: Optional bool (enable/disable) or schema dict overriding tool
+                input validation rules.
+            **kwargs: Additional input values.
+        """
+        matched_tool = (
+            tool_registry.get_tool_by_id(tool_id)
+            if hasattr(tool_registry, "get_tool_by_id")
+            else None
+        )
+        if not matched_tool and hasattr(tool_registry, "get_tool"):
+            matched_tool = tool_registry.get_tool(tool_id)
+
+        if not matched_tool:
+            err_out = {
+                "status_code": 404,
+                "http_code": 404,
+                "error": f"Tool with ID '{tool_id}' not found in tool registry.",
+                "error_code": "tool_not_found",
+                "data": None,
+                "result": None,
+                "headers": {},
+                "success": False,
+            }
+            obs_mgr.record_tool_call(
+                tool_name=tool_id,
+                http_method="MCP",
+                http_url="mcp://tools/call_from_tool_id",
+                input_params=dict(inputs or {}),
+                output_params=err_out,
+                status_code=404,
+                success=False,
+                error_code="tool_not_found",
+                error_message=err_out["error"],
+                own_behaviour={"decision": "refused_tool_not_found"},
+            )
+            return err_out
+
+        resolved_tname = (
+            (matched_tool.get("identity") or {}).get("name")
+            or matched_tool.get("name")
+            or tool_id
+        )
+        return await call_from_config(
+            config=None,
+            inputs=inputs,
+            tool_name=resolved_tname,
+            gateway_context=gateway_context,
+            frontend_auth=frontend_auth,
+            agent_context=agent_context,
+            schema_control=schema_control,
+            **kwargs,
+        )
+
+    @server.tool(
+        name="call_from_tool_id",
+        description=(
+            "Execute an API tool by its tool_id or name using the server's ToolRegistry. "
+            "Allows calling endpoints without providing full connection or authentication parameters."
+        ),
+    )
+    async def _mcp_call_from_tool_id(
+        tool_id: str,
+        inputs: Optional[Dict[str, Any]] = None,
+        gateway_context: Optional[Dict[str, Any]] = None,
+        frontend_auth: Optional[Dict[str, Any]] = None,
+        agent_context: Optional[Dict[str, Any]] = None,
+        schema_control: Optional[Union[bool, Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """MCP tool wrapper for call_from_tool_id."""
+        return await call_from_tool_id(
+            tool_id=tool_id,
+            inputs=inputs,
+            gateway_context=gateway_context,
+            frontend_auth=frontend_auth,
+            agent_context=agent_context,
+            schema_control=schema_control,
+        )
+
+    def execute_from_tool_id_sync(
+        tool_id: str,
+        inputs: Optional[Dict[str, Any]] = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
+        """Synchronous helper for execute_from_tool_id."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop and loop.is_running():
+            import concurrent.futures
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                return pool.submit(
+                    asyncio.run,
+                    call_from_tool_id(tool_id=tool_id, inputs=inputs, **kwargs),
+                ).result()
+        return asyncio.run(call_from_tool_id(tool_id=tool_id, inputs=inputs, **kwargs))
+
+    call_from_tool_id_sync = execute_from_tool_id_sync
+    execute_from_tool_id = call_from_tool_id
+    server.call_from_tool_id = call_from_tool_id
+    server.call_from_tool_id_sync = call_from_tool_id_sync
+    server.execute_from_tool_id = execute_from_tool_id
+    server.execute_from_tool_id_sync = execute_from_tool_id_sync
+
     server.call_api = call_api
     server.execute = call_from_config
     server.execute_sync = execute_from_config_sync
@@ -3908,6 +4494,14 @@ def create_universal_mcp_server(
     server.call_from_config_sync = call_from_config_sync
     server.call_api_from_config = call_api_from_config
     server.call_api_from_config_sync = call_api_from_config_sync
+    server.list_registry_tools = list_tools
+    server.filter_registry_tools = filter_tools
+    server.search_registry_tools = search_tools
+    server.agent_registration = (
+        permission_controller.enforce_for_all_requests
+    )
+    server.tool_display_fields = resolved_tool_display_fields
+    server.allow_partial_config = resolved_allow_partial_config
 
     if not hasattr(server, "streamable_http_app"):
         def _streamable_http_app(*args: Any, **kwargs: Any) -> Any:
@@ -4192,6 +4786,25 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=None,
         help="Require mutual TLS (mTLS) client certificates when TLS is enabled (TLS_CLIENT_AUTH).",
     )
+    parser.add_argument(
+        "--agent-registration",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Activate or deactivate agent registration enforcement prior to connecting to endpoints (AGENT_REGISTRATION).",
+    )
+    parser.add_argument(
+        "--tool-display-fields",
+        default=None,
+        help="Comma-separated list or JSON array of tool configuration fields to display to agents (TOOL_DISPLAY_FIELDS).",
+    )
+    parser.add_argument(
+        "--partial-config",
+        "--allow-partial-config",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        dest="allow_partial_config",
+        help="Allow or disallow executing call_from_config from a partial tool configuration (ALLOW_PARTIAL_CONFIG).",
+    )
 
     args = parser.parse_args(argv)
 
@@ -4321,6 +4934,13 @@ def parse_arguments(argv: Optional[List[str]] = None) -> argparse.Namespace:
     args.tls_client_auth = _parse_bool(
         _resolve(args.tls_client_auth, "tls_client_auth", "TLS_CLIENT_AUTH", False)
     )
+    raw_ag_reg = _resolve(args.agent_registration, "agent_registration", "AGENT_REGISTRATION", None)
+    args.agent_registration = _parse_bool(raw_ag_reg) if raw_ag_reg is not None else None
+    args.tool_display_fields = _resolve(
+        args.tool_display_fields, "tool_display_fields", "TOOL_DISPLAY_FIELDS", None
+    )
+    raw_partial = _resolve(args.allow_partial_config, "allow_partial_config", "ALLOW_PARTIAL_CONFIG", None)
+    args.allow_partial_config = _parse_bool(raw_partial) if raw_partial is not None else True
 
     return args
 
@@ -4419,6 +5039,9 @@ def main() -> None:
         tls_keyfile=args.tls_keyfile,
         tls_ca_certs=args.tls_ca_certs,
         tls_client_auth=args.tls_client_auth,
+        agent_registration=args.agent_registration,
+        tool_display_fields=args.tool_display_fields,
+        allow_partial_config=args.allow_partial_config,
     )
     logger.info(
         "Starting Universal MCP Server (transport=%s, host=%s, port=%d, tls=%s, loaded_tools=%d)",

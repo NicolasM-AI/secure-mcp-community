@@ -447,10 +447,18 @@ def extract_tool_def(config_data: Union[Dict[str, Any], list], tool_name: Option
     elif isinstance(config_data, dict):
         if "tools" in config_data and isinstance(config_data["tools"], list):
             tools = config_data["tools"]
-        elif "connection" in config_data or "identity" in config_data:
+        elif (
+            "connection" in config_data
+            or "identity" in config_data
+            or "tool_id" in config_data
+            or "id" in config_data
+            or "name" in config_data
+        ):
             return config_data
         else:
-            raise ValueError("Invalid config format: expected 'tools' list or a single tool definition with 'connection'")
+            raise ValueError(
+                "Invalid config format: expected 'tools' list or a tool definition with 'connection', 'identity', 'tool_id', or 'name'"
+            )
     else:
         raise ValueError(f"Unexpected configuration format: {type(config_data)}")
 
@@ -458,13 +466,25 @@ def extract_tool_def(config_data: Union[Dict[str, Any], list], tool_name: Option
         raise ValueError("No tools found in config")
 
     if tool_name:
+        clean_name = str(tool_name).strip().lower()
         for t in tools:
-            if t.get("identity", {}).get("name") == tool_name:
+            ident_name = str((t.get("identity") or {}).get("name") or t.get("name") or "").strip().lower()
+            if ident_name and ident_name == clean_name:
                 return t
         for t in tools:
-            if t.get("identity", {}).get("name", "").lower() == tool_name.lower():
+            tid = str(
+                t.get("tool_id")
+                or t.get("id")
+                or (t.get("identity") or {}).get("tool_id")
+                or (t.get("identity") or {}).get("id")
+                or ""
+            ).strip().lower()
+            if tid and tid == clean_name:
                 return t
-        available = [t.get("identity", {}).get("name") for t in tools]
+        available = [
+            (t.get("identity") or {}).get("name") or t.get("name") or t.get("tool_id")
+            for t in tools
+        ]
         raise ValueError(f"Tool '{tool_name}' not found in config. Available tools: {available}")
 
     return tools[0]

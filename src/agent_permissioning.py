@@ -752,6 +752,24 @@ class PermissionController:
         self.protect_discovery_tools = protect_discovery_tools
         self.exempt_tools: Set[str] = set(exempt_tools or ())
 
+    @property
+    def agent_registration(self) -> bool:
+        """Alias for `self.enforce_for_all_requests`."""
+        return self.enforce_for_all_requests
+
+    @agent_registration.setter
+    def agent_registration(self, value: bool) -> None:
+        self.enforce_for_all_requests = bool(value)
+
+    @property
+    def require_agent_registration(self) -> bool:
+        """Alias for `self.enforce_for_all_requests`."""
+        return self.enforce_for_all_requests
+
+    @require_agent_registration.setter
+    def require_agent_registration(self, value: bool) -> None:
+        self.enforce_for_all_requests = bool(value)
+
     def _describe_target(
         self,
         method: Optional[str],
